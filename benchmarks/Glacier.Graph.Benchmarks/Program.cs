@@ -23,6 +23,7 @@ public static class Program
         Console.WriteLine("================================================================================");
 
         RunCsrTraversalBenchmarks();
+        RunColdOutOfCorePrefetchBenchmarks();
         RunSimdKernelBenchmarks();
 
         Console.WriteLine("\n================================================================================");
@@ -173,6 +174,159 @@ public static class Program
             {
                 try { File.Delete(tempCsr); } catch { }
             }
+        }
+    }
+
+    private static void RunColdOutOfCorePrefetchBenchmarks()
+    {
+        Console.WriteLine("\n[1b] Cold Out-of-Core CSR Traversal (PrefetchVirtualMemory / madvise Lookahead):");
+        Console.WriteLine($"    OS Page Prefetch Supported: {CsrGraphStore.IsOsPagePrefetchSupported}");
+
+        const int nodeCount = 500_000;
+        const int degree = 24;
+        const int edgeCount = nodeCount * degree; // 12M edges (~150 MB GCSR file)
+
+        string coldPathA = Path.Combine(Path.GetTempPath(), $"glacier_cold_a_{Guid.NewGuid():N}.gcsr");
+        string coldPathB = Path.Combine(Path.GetTempPath(), $"glacier_cold_b_{Guid.NewGuid():N}.gcsr");
+
+        try
+        {
+            WriteUnbufferedSyntheticGcsr(coldPathA, nodeCount, degree);
+            WriteUnbufferedSyntheticGcsr(coldPathB, nodeCount, degree);
+            long fileSizeMb = new FileInfo(coldPathA).Length / (1024 * 1024);
+
+            int[] neighborhoodBuf = new int[20_000];
+            int[] pathBuf = new int[4096];
+
+            // 1. Cold MMF 3-hop neighborhood + Dijkstra WITHOUT prefetch
+            using var storeNoPrefetch = new CsrGraphStore(coldPathA, useMemoryMapping: true, prefetchOnOpen: false, maxMemoryBytes: 256 * 1024);
+            var searchNoPrefetch = new CsrGraphSearch(storeNoPrefetch);
+
+            var swColdNoBfs = Stopwatch.StartNew();
+            int foundNo = searchNoPrefetch.FindNeighborhood(1, maxHops: 3, neighborhoodBuf.AsSpan());
+            swColdNoBfs.Stop();
+
+            var swColdNoDij = Stopwatch.StartNew();
+            int pathLenNo = searchNoPrefetch.FindShortestPathDijkstra(1, 250_000, pathBuf.AsSpan());
+            swColdNoDij.Stop();
+
+            // 2. Cold MMF 3-hop neighborhood + Dijkstra WITH single-syscall coarse OS PrefetchAll()
+            using var storePrefetch = new CsrGraphStore(coldPathB, maxMemoryBytes: 256 * 1024, useMemoryMapping: true, prefetchOnOpen: false);
+            var searchPrefetch = new CsrGraphSearch(storePrefetch);
+
+            var swColdWithBfs = Stopwatch.StartNew();
+            storePrefetch.PrefetchTopology();
+            int foundWith = searchPrefetch.FindNeighborhood(1, maxHops: 3, neighborhoodBuf.AsSpan());
+            swColdWithBfs.Stop();
+
+            var swColdWithDij = Stopwatch.StartNew();
+            storePrefetch.PrefetchWeights();
+            int pathLenWith = searchPrefetch.FindShortestPathDijkstra(1, 250_000, pathBuf.AsSpan());
+            swColdWithDij.Stop();
+
+            // 3. Warm MMF (second pass on resident pages)
+            var swWarmNo = Stopwatch.StartNew();
+            for (int r = 0; r < 10; r++) _ = searchNoPrefetch.FindNeighborhood(1 + r, maxHops: 3, neighborhoodBuf.AsSpan());
+            swWarmNo.Stop();
+
+            // 4. Software LRU Page Cache (useMemoryMapping: false, 2 MB = 512 pages)
+            using var storeLru = new CsrGraphStore(coldPathA, maxMemoryBytes: 2 * 1024 * 1024, useMemoryMapping: false);
+            var searchLru = new CsrGraphSearch(storeLru);
+            var swLru = Stopwatch.StartNew();
+            int foundLru = searchLru.FindNeighborhood(1, maxHops: 2, neighborhoodBuf.AsSpan());
+            swLru.Stop();
+
+            Console.WriteLine($"    Graph: {nodeCount:N0} nodes, {edgeCount:N0} edges ({fileSizeMb} MB GCSR on NVMe)");
+            Console.WriteLine($"    Cold 3-Hop Neighborhood : NoPrefetch={swColdNoBfs.Elapsed.TotalMilliseconds,7:F2} ms (n={foundNo}) | PrefetchTopology={swColdWithBfs.Elapsed.TotalMilliseconds,7:F2} ms (n={foundWith}, {swColdNoBfs.Elapsed.TotalMilliseconds / Math.Max(swColdWithBfs.Elapsed.TotalMilliseconds, 0.001):F2}x)");
+            Console.WriteLine($"    Cold Dijkstra (1->250K) : NoPrefetch={swColdNoDij.Elapsed.TotalMilliseconds,7:F2} ms (len={pathLenNo}) | PrefetchWeights ={swColdWithDij.Elapsed.TotalMilliseconds,7:F2} ms (len={pathLenWith}, {swColdNoDij.Elapsed.TotalMilliseconds / Math.Max(swColdWithDij.Elapsed.TotalMilliseconds, 0.001):F2}x)");
+            Console.WriteLine($"    Warm 3-Hop (10x avg)    : {swWarmNo.Elapsed.TotalMilliseconds / 10.0,7:F3} ms");
+            Console.WriteLine($"    LRU Cache 2-Hop (2MB)   : {swLru.Elapsed.TotalMilliseconds,7:F2} ms (n={foundLru})");
+        }
+        finally
+        {
+            if (File.Exists(coldPathA)) try { File.Delete(coldPathA); } catch { }
+            if (File.Exists(coldPathB)) try { File.Delete(coldPathB); } catch { }
+        }
+    }
+
+    private static void WriteUnbufferedSyntheticGcsr(string path, int nodeCount, int degree)
+    {
+        // Build full GCSR v3 stream in memory buffer, then write with FILE_FLAG_NO_BUFFERING on Windows
+        // so pages bypass the OS page cache and start genuinely cold.
+        using var ms = new MemoryStream(capacity: 16 * 1024 * 1024);
+        using (var w = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true))
+        {
+            w.Write("GCSR");
+            w.Write(3); // GCSR v3
+            w.Write(nodeCount);
+            w.Write(nodeCount * degree);
+            w.Write(0); // flags (unsorted)
+            w.Write(1); // 1 relation type
+            w.Write("EDGE");
+            w.Write(1);
+            w.Write(0); // 0 external ID mappings (internal IDs 1..nodeCount used directly)
+            w.Write(0); // 0 metadata slots
+            w.Flush();
+
+            // rowOffsets: nodeCount + 2 ints
+            for (int i = 0; i <= nodeCount + 1; i++)
+            {
+                int off = i <= 1 ? 0 : Math.Min(nodeCount, i - 1) * degree;
+                w.Write(off);
+            }
+
+            // columnIndices: deterministic pseudo-random scattered targets across [1..nodeCount]
+            uint rngState = 0x9E3779B9u;
+            for (int u = 1; u <= nodeCount; u++)
+            {
+                for (int d = 0; d < degree; d++)
+                {
+                    rngState ^= rngState << 13;
+                    rngState ^= rngState >> 17;
+                    rngState ^= rngState << 5;
+                    int target = (int)(rngState % (uint)nodeCount) + 1;
+                    w.Write(target);
+                }
+            }
+
+            // edgeRelations: all 1
+            for (int e = 0; e < nodeCount * degree; e++)
+                w.Write(1);
+
+            // edgeWeights: deterministic weights
+            for (int e = 0; e < nodeCount * degree; e++)
+                w.Write(1.0f + (e & 7) * 0.25f);
+        }
+
+        byte[] raw = ms.GetBuffer();
+        int exactLen = (int)ms.Length;
+        const FileOptions NoBuffering = (FileOptions)0x20000000;
+        if (OperatingSystem.IsWindows())
+        {
+            int paddedLen = (exactLen + 4095) & ~4095;
+            byte[] aligned = System.Buffers.ArrayPool<byte>.Shared.Rent(paddedLen);
+            try
+            {
+                Array.Copy(raw, aligned, exactLen);
+                Array.Clear(aligned, exactLen, paddedLen - exactLen);
+                using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 4096, NoBuffering | FileOptions.WriteThrough))
+                {
+                    fs.Write(aligned, 0, paddedLen);
+                }
+                // Truncate to exact GCSR byte length without caching file pages
+                using (var fsTrunc = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+                {
+                    fsTrunc.SetLength(exactLen);
+                }
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(aligned);
+            }
+        }
+        else
+        {
+            File.WriteAllBytes(path, raw.AsSpan(0, exactLen).ToArray());
         }
     }
 

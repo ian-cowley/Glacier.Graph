@@ -24,6 +24,8 @@ namespace Glacier.Graph.Storage
         public int NodeCount { get; private set; }
         public int EdgeCount { get; private set; }
         public bool IsSorted { get; private set; }
+        public bool IsMemoryMapped => _basePointer != null;
+        public static bool IsOsPagePrefetchSupported => OsPagePrefetch.IsSupported;
         internal bool HasEdgeWeights => _edgeWeightsStart >= 0;
 
         private readonly FileStream _fs;
@@ -48,6 +50,11 @@ namespace Glacier.Graph.Storage
         private long _accessCounter = 0;
 
         public CsrGraphStore(string filePath, int maxMemoryBytes = 256 * 1024, bool useMemoryMapping = true)
+            : this(filePath, maxMemoryBytes, useMemoryMapping, prefetchOnOpen: false)
+        {
+        }
+
+        public CsrGraphStore(string filePath, int maxMemoryBytes, bool useMemoryMapping, bool prefetchOnOpen)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
             ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(maxMemoryBytes, 0);
@@ -204,6 +211,11 @@ namespace Glacier.Graph.Storage
                     _pages = Array.Empty<byte[]>();
                     _pageTags = Array.Empty<long>();
                     _pageAccess = Array.Empty<long>();
+                }
+
+                if (prefetchOnOpen && _basePointer != null)
+                {
+                    PrefetchAll(includeWeights: HasEdgeWeights);
                 }
             }
             catch
@@ -604,6 +616,199 @@ namespace Glacier.Graph.Storage
             int e = ReadInt32(rowOffsetPos + sizeof(int));
             ValidateEdgeSliceBounds(s, e);
             return new CsrEdgeEnumerator(this, s, e);
+        }
+
+        /// <summary>
+        /// Issues an OS lookahead virtual-memory page prefetch (<c>PrefetchVirtualMemory</c> on Windows /
+        /// <c>madvise(MADV_WILLNEED)</c> on Linux) for the CSR row-offsets and column-indices sections.
+        /// </summary>
+        public void PrefetchTopology()
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_basePointer == null) return;
+            long len = _edgeRelationsStart - _rowOffsetsStart;
+            if (len > 0)
+            {
+                PrefetchFileRange(_rowOffsetsStart, len);
+            }
+        }
+
+        /// <summary>
+        /// Issues an OS lookahead virtual-memory page prefetch for the CSR edge-weights section (if present).
+        /// </summary>
+        public void PrefetchWeights()
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_basePointer == null || _edgeWeightsStart < 0) return;
+            long len = _fileLength - _edgeWeightsStart;
+            if (len > 0)
+            {
+                PrefetchFileRange(_edgeWeightsStart, len);
+            }
+        }
+
+        /// <summary>
+        /// Issues a single-syscall OS lookahead virtual-memory page prefetch for the memory-mapped CSR payload
+        /// (<c>PrefetchVirtualMemory</c> on Windows / <c>madvise(MADV_WILLNEED)</c> on Linux).
+        /// </summary>
+        public void PrefetchAll(bool includeWeights = true)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_basePointer == null) return;
+
+            if (includeWeights)
+            {
+                long len = _fileLength - _rowOffsetsStart;
+                if (len > 0) PrefetchFileRange(_rowOffsetsStart, len);
+            }
+            else
+            {
+                PrefetchTopology();
+            }
+        }
+
+        /// <summary>
+        /// Issues an OS lookahead virtual-memory page prefetch (<c>PrefetchVirtualMemory</c> on Windows /
+        /// <c>madvise(MADV_WILLNEED)</c> on Linux) for a byte range of the memory-mapped CSR file.
+        /// </summary>
+        public void PrefetchFileRange(long offset, long byteLength)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_basePointer == null || byteLength <= 0 || offset >= _fileLength) return;
+
+            long clampedOffset = Math.Max(0L, offset);
+            long clampedLen = Math.Min(byteLength, _fileLength - clampedOffset);
+            if (clampedLen > 0)
+            {
+                OsPagePrefetch.PrefetchRange(_basePointer + clampedOffset, (ulong)clampedLen);
+            }
+        }
+
+        /// <summary>
+        /// Issues an OS lookahead virtual-memory page prefetch for a single node's CSR adjacency slice
+        /// (and edge weights when <paramref name="includeWeights"/> is true).
+        /// </summary>
+        public void PrefetchNode(int internalId, bool includeWeights = false)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_basePointer == null || internalId <= 0 || internalId > NodeCount) return;
+
+            int* pRowOffsets = (int*)(_basePointer + _rowOffsetsStart);
+            int startIdx = pRowOffsets[internalId];
+            int endIdx = pRowOffsets[internalId + 1];
+            if (startIdx < 0 || endIdx <= startIdx || endIdx > EdgeCount) return;
+
+            long edgeCount = endIdx - startIdx;
+            if (includeWeights && _edgeWeightsStart >= 0)
+            {
+                OsPagePrefetch.Win32MemoryRangeEntry* entries = stackalloc OsPagePrefetch.Win32MemoryRangeEntry[2];
+                entries[0] = new OsPagePrefetch.Win32MemoryRangeEntry
+                {
+                    VirtualAddress = (IntPtr)(_basePointer + _columnIndicesStart + (long)startIdx * sizeof(int)),
+                    NumberOfBytes = (nuint)(edgeCount * sizeof(int))
+                };
+                entries[1] = new OsPagePrefetch.Win32MemoryRangeEntry
+                {
+                    VirtualAddress = (IntPtr)(_basePointer + _edgeWeightsStart + (long)startIdx * sizeof(float)),
+                    NumberOfBytes = (nuint)(edgeCount * sizeof(float))
+                };
+                OsPagePrefetch.PrefetchRanges(entries, 2);
+            }
+            else
+            {
+                OsPagePrefetch.PrefetchRange(
+                    _basePointer + _columnIndicesStart + (long)startIdx * sizeof(int),
+                    (ulong)(edgeCount * sizeof(int)));
+            }
+        }
+
+        /// <summary>
+        /// Batches OS lookahead virtual-memory page prefetching across a frontier of node IDs in a minimal number of syscalls.
+        /// </summary>
+        public void PrefetchNodes(ReadOnlySpan<int> internalIds, bool includeWeights = false)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_basePointer == null || internalIds.IsEmpty || !OsPagePrefetch.IsSupported) return;
+
+            const int MaxBatchEntries = 64;
+            OsPagePrefetch.Win32MemoryRangeEntry* entries = stackalloc OsPagePrefetch.Win32MemoryRangeEntry[MaxBatchEntries];
+            int entryCount = 0;
+            int* pRowOffsets = (int*)(_basePointer + _rowOffsetsStart);
+            bool withWeights = includeWeights && _edgeWeightsStart >= 0;
+
+            for (int i = 0; i < internalIds.Length; i++)
+            {
+                int id = internalIds[i];
+                if (id <= 0 || id > NodeCount) continue;
+
+                int startIdx = pRowOffsets[id];
+                int endIdx = pRowOffsets[id + 1];
+                if (startIdx < 0 || endIdx <= startIdx || endIdx > EdgeCount) continue;
+
+                long bytes = (long)(endIdx - startIdx) * sizeof(int);
+                int needed = withWeights ? 2 : 1;
+                if (entryCount + needed > MaxBatchEntries)
+                {
+                    OsPagePrefetch.PrefetchRanges(entries, entryCount);
+                    entryCount = 0;
+                }
+
+                entries[entryCount++] = new OsPagePrefetch.Win32MemoryRangeEntry
+                {
+                    VirtualAddress = (IntPtr)(_basePointer + _columnIndicesStart + (long)startIdx * sizeof(int)),
+                    NumberOfBytes = (nuint)bytes
+                };
+
+                if (withWeights)
+                {
+                    entries[entryCount++] = new OsPagePrefetch.Win32MemoryRangeEntry
+                    {
+                        VirtualAddress = (IntPtr)(_basePointer + _edgeWeightsStart + (long)startIdx * sizeof(float)),
+                        NumberOfBytes = (nuint)bytes
+                    };
+                }
+            }
+
+            if (entryCount > 0)
+            {
+                OsPagePrefetch.PrefetchRanges(entries, entryCount);
+            }
+        }
+
+        /// <summary>
+        /// Batches OS lookahead virtual-memory page prefetching for the row-offset entries of upcoming frontier nodes.
+        /// </summary>
+        internal void PrefetchRowOffsets(ReadOnlySpan<int> internalIds)
+        {
+            if (_basePointer == null || internalIds.IsEmpty || !OsPagePrefetch.IsSupported) return;
+
+            const int MaxBatchEntries = 64;
+            OsPagePrefetch.Win32MemoryRangeEntry* entries = stackalloc OsPagePrefetch.Win32MemoryRangeEntry[MaxBatchEntries];
+            int entryCount = 0;
+            byte* rowBase = _basePointer + _rowOffsetsStart;
+
+            for (int i = 0; i < internalIds.Length; i++)
+            {
+                int id = internalIds[i];
+                if (id <= 0 || id > NodeCount) continue;
+
+                if (entryCount == MaxBatchEntries)
+                {
+                    OsPagePrefetch.PrefetchRanges(entries, entryCount);
+                    entryCount = 0;
+                }
+
+                entries[entryCount++] = new OsPagePrefetch.Win32MemoryRangeEntry
+                {
+                    VirtualAddress = (IntPtr)(rowBase + (long)id * sizeof(int)),
+                    NumberOfBytes = 2 * sizeof(int)
+                };
+            }
+
+            if (entryCount > 0)
+            {
+                OsPagePrefetch.PrefetchRanges(entries, entryCount);
+            }
         }
 
         public void Dispose()

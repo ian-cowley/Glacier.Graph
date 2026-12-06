@@ -2,6 +2,12 @@
 
 All notable changes to `Glacier.Graph` are documented here.
 
+## v1.3.0
+
+- Added cross-platform `OsPagePrefetch` (`PrefetchVirtualMemory` on Windows, `madvise(MADV_WILLNEED)` on Linux, safe no-op elsewhere) for memory-mapped CSR graph files.
+- Added `prefetchOnOpen` constructor option and coarse range/section prefetch APIs (`PrefetchTopology()`, `PrefetchWeights()`, `PrefetchAll()`, `PrefetchFileRange()`, `PrefetchNode()`, `PrefetchNodes()`) to `CsrGraphStore` (bounds-clamped and safe in non-MMF LRU mode), accelerating cold 3-hop traversal (`2.59x–5.88x`) and cold Dijkstra (`1.86x–1.95x`).
+- Empirical R&D gate: Evaluated and reverted per-frontier inner-loop prefetch inside `CsrGraphSearch` due to syscall overhead regressions (`0.46x–0.71x` cold, `13.8x` slower warm).
+
 ## v1.2.1
 
 - Added `GLACIER_GRAPH_DATA_DIR` path-jailing (`ResolveSafePath`) in `GraphMcpServer` and `Glacier.Graph.Host` to block directory traversal (`..`) and out-of-root `save_graph` / `load_graph` paths.

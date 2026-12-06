@@ -378,7 +378,7 @@ public class RemediationComplianceTests : IDisposable
         {
             Assert.Equal("2.0", initDoc.RootElement.GetProperty("jsonrpc").GetString());
             Assert.Equal(1, initDoc.RootElement.GetProperty("id").GetInt32());
-            Assert.Equal("1.2.1", initDoc.RootElement.GetProperty("result").GetProperty("serverInfo").GetProperty("version").GetString());
+            Assert.Equal("1.3.0", initDoc.RootElement.GetProperty("result").GetProperty("serverInfo").GetProperty("version").GetString());
         }
 
         // Verify tools/list response (id=2)

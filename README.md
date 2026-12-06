@@ -44,7 +44,7 @@ int len = csrSearch.FindShortestPathDijkstra(1, 2, path);
 ## What You Can Do
 
 - **Mutate and snapshot Forward-Star graphs (`GraphStore`):** Add nodes with optional metadata, link weighted directed edges (`weight >= 0.0f`), enumerate edges safely under `ReaderWriterLockSlim`, and serialize compact active arrays to disk (`GLGR` v2 `.bin`).
-- **Compile and query static CSR graphs (`CsrGraphCompiler` & `CsrGraphStore`):** Compile `.bin`/in-memory graphs into `GCSR` v3 files with sorted adjacency lists, and read via zero-copy `MemoryMappedFile` spans or a strictly bounded 4 KB software LRU page cache.
+- **Compile and query static CSR graphs (`CsrGraphCompiler` & `CsrGraphStore`):** Compile `.bin`/in-memory graphs into `GCSR` v3 files with sorted adjacency lists, and read via zero-copy `MemoryMappedFile` spans (with OS lookahead virtual-memory prefetch via `PrefetchVirtualMemory` on Windows / `madvise(MADV_WILLNEED)` on Linux: `prefetchOnOpen`, `PrefetchTopology()`, `PrefetchWeights()`, `PrefetchAll()`, `PrefetchFileRange()`, `PrefetchNode()`, `PrefetchNodes()`) or a strictly bounded 4 KB software LRU page cache.
 - **Run zero-allocation traversals (`GraphSearch` & `CsrGraphSearch`):** Execute unweighted BFS, DFS, weighted Dijkstra, k-hop neighborhoods, and triplet queries (`FindNeighborhoodTriplets`) using pooled generation-tagged buffers in `TraversalScratchWorkspace`.
 - **Vectorize neighbor operations (`CsrKernels`):** Run AVX-512, AVX2, and SSE/AdvSIMD `ContainsNeighbor`, `IndexOfNeighbor`, `ComputeDegrees`, `CountCommonNeighbors`, `IntersectCommonNeighbors`, and `PersonalizedPageRank`.
 - **Serve graphs over stdio MCP (`Glacier.Graph.Host`):** Run `GraphMcpServer` for `add_node`, `add_edge`, `find_shortest_path`, `find_neighborhood`, `save_graph`, `load_graph`, and `ping` inside a `GLACIER_GRAPH_DATA_DIR` path jail.
@@ -62,8 +62,10 @@ Measured on this workstation (`.NET 10.0.15` Release x64, `AMD Ryzen AI 9 HX 370
 | BFS (string baseline) | 7,919 ops/s | 126.28 us | 4,192 B/op | Managed list output |
 | BFS (`Span<int>` scratch) | 7,294 ops/s | 137.09 us | 0 B/op | Pooled `TraversalScratchWorkspace` |
 | DFS (`Span<int>` scratch) | 10,194 ops/s | 98.10 us | 0 B/op | Forward-Star array |
-| CSR MMF BFS (`Span<int>`) | 9,661 ops/s | 103.51 us | 0 B/op | Memory-mapped `GCSR` |
-| CSR MMF Dijkstra (`Span<int>`) | 590 ops/s | 1,693.96 us | 0 B/op | Weighted shortest path |
+| CSR MMF BFS (`Span<int>`) | 9,147 ops/s | 109.33 us | 0 B/op | Memory-mapped `GCSR` |
+| CSR MMF Dijkstra (`Span<int>`) | 601 ops/s | 1,662.53 us | 0 B/op | Weighted shortest path |
+| Cold Out-of-Core 3-Hop (500K / 12M edges, 139 MB) | — | 69.23 ms -> **11.78 ms** | 0 B/op | **`5.88x` faster** with `PrefetchTopology()` |
+| Cold Out-of-Core Dijkstra (500K / 12M edges, 139 MB) | — | 387.83 ms -> **198.43 ms** | 0 B/op | **`1.95x` faster** with `PrefetchWeights()` |
 | `CsrKernels.ContainsNeighbor` (64) | 887.3 MOps/s | — | 0 B | `114.3x` vs `7.8 MOps/s` scalar |
 
 See [docs/benchmarks.md](docs/benchmarks.md) for all kernel sizes and reproduction commands.

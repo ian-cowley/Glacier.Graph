@@ -13,8 +13,8 @@
 
     <!-- NuGet Package Metadata -->
     <PackageId>Glacier.Graph</PackageId>
-    <Version>1.2.1</Version>
-    <PackageReleaseNotes>v1.2.1: Atomic temp+fsync persistence, ReaderWriterLockSlim read concurrency in GraphMcpServer, and path containment checks.</PackageReleaseNotes>
+    <Version>1.3.0</Version>
+    <PackageReleaseNotes>v1.3.0: Added cross-platform OsPagePrefetch (PrefetchVirtualMemory on Windows / madvise MADV_WILLNEED on Linux) and coarse section prefetching in CsrGraphStore (PrefetchTopology, PrefetchWeights, PrefetchAll, prefetchOnOpen), delivering 2.59x-5.88x faster cold 3-hop traversal and 1.86x-1.95x faster cold Dijkstra.</PackageReleaseNotes>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>Zero-allocation Forward Star and memory-mapped Compressed Sparse Row (CSR) graph database, SIMD AVX-512 traversal engine, weighted Dijkstra pathfinding, and Native AOT MCP server for .NET 10.</Description>

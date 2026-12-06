@@ -134,7 +134,7 @@ namespace Glacier.Graph.Tests
             // 1: initialize
             Assert.Equal("2024-11-05", responses[0].RootElement.GetProperty("result").GetProperty("protocolVersion").GetString());
             Assert.Equal("Glacier.Graph", responses[0].RootElement.GetProperty("result").GetProperty("serverInfo").GetProperty("name").GetString());
-            Assert.Equal("1.2.1", responses[0].RootElement.GetProperty("result").GetProperty("serverInfo").GetProperty("version").GetString());
+            Assert.Equal("1.3.0", responses[0].RootElement.GetProperty("result").GetProperty("serverInfo").GetProperty("version").GetString());
 
             // 2: tools/list
             var toolNames = responses[1].RootElement.GetProperty("result").GetProperty("tools")
