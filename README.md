@@ -44,7 +44,7 @@ int len = csrSearch.FindShortestPathDijkstra(1, 2, path);
 ## What You Can Do
 
 - **Mutate and snapshot Forward-Star graphs (`GraphStore`):** Add nodes with optional metadata, link weighted directed edges (`weight >= 0.0f`), enumerate edges safely under `ReaderWriterLockSlim`, and serialize compact active arrays to disk (`GLGR` v2 `.bin`).
-- **Compile and query static CSR graphs (`CsrGraphCompiler` & `CsrGraphStore`):** Compile `.bin`/in-memory graphs into `GCSR` v3 files with sorted adjacency lists, and read via zero-copy `MemoryMappedFile` spans (with OS lookahead virtual-memory prefetch via `PrefetchVirtualMemory` on Windows / `madvise(MADV_WILLNEED)` on Linux: `prefetchOnOpen`, `PrefetchTopology()`, `PrefetchWeights()`, `PrefetchAll()`, `PrefetchFileRange()`, `PrefetchNode()`, `PrefetchNodes()`) or a strictly bounded 4 KB software LRU page cache.
+- **Compile and query static CSR graphs (`CsrGraphCompiler`, `CsrGraphStore`, `OsPagePrefetch`):** Compile `.bin`/in-memory graphs into `GCSR` v3 files with sorted adjacency lists, and read via zero-copy `MemoryMappedFile` spans (with cross-platform `OsPagePrefetch` lookahead via `PrefetchVirtualMemory` on Windows / `madvise(MADV_WILLNEED)` on Linux: `prefetchOnOpen`, `PrefetchTopology()`, `PrefetchWeights()`, `PrefetchAll()`, `PrefetchFileRange()`, `PrefetchNode()`, `PrefetchNodes()`) or a strictly bounded 4 KB software LRU page cache.
 - **Run zero-allocation traversals (`GraphSearch` & `CsrGraphSearch`):** Execute unweighted BFS, DFS, weighted Dijkstra, k-hop neighborhoods, and triplet queries (`FindNeighborhoodTriplets`) using pooled generation-tagged buffers in `TraversalScratchWorkspace`.
 - **Vectorize neighbor operations (`CsrKernels`):** Run AVX-512, AVX2, and SSE/AdvSIMD `ContainsNeighbor`, `IndexOfNeighbor`, `ComputeDegrees`, `CountCommonNeighbors`, `IntersectCommonNeighbors`, and `PersonalizedPageRank`.
 - **Serve graphs over stdio MCP (`Glacier.Graph.Host`):** Run `GraphMcpServer` for `add_node`, `add_edge`, `find_shortest_path`, `find_neighborhood`, `save_graph`, `load_graph`, and `ping` inside a `GLACIER_GRAPH_DATA_DIR` path jail.
@@ -76,7 +76,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for all kernel sizes and reproducti
 - [MCP Host Guide](docs/mcp.md) — Client setup, environment variables, path jailing, and tool schemas for `Glacier.Graph.Host`
 - [Architecture](docs/architecture.md) — Forward-Star arrays, `GLGR` v2 / `GCSR` v3 binary layouts, locking, and generation tagging
 - [Benchmarks](docs/benchmarks.md) — Complete traversal and SIMD kernel benchmark results
-- [Changelog](CHANGELOG.md) — Release history (`v1.1.0` – `v1.2.1`)
+- [Changelog](CHANGELOG.md) — Release history (`v1.1.0` – `v1.3.0`)
 
 ## License & Credits
 

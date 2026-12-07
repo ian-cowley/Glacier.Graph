@@ -1,4 +1,4 @@
-# Glacier.Graph Architecture (`v1.2.1`)
+# Glacier.Graph Architecture (`v1.3.0`)
 
 `Glacier.Graph` splits dynamic write workloads from read-heavy analytical traversals across two binary representations: a mutable Forward-Star array store (`GraphStore`) and a read-only Compressed Sparse Row store (`CsrGraphStore`).
 
@@ -39,6 +39,9 @@ Instead of allocating `Node` and `Edge` reference objects, `GraphStore` stores g
 | `edgeWeights` | `float32[EdgeCount]` | Parallel non-negative edge weights (`v2+`) |
 
 `CsrGraphStore` validates magic bytes, version bounds, counts, and total stream byte length before creating a `MemoryMappedFile` or initializing a fixed-size 4 KB LRU page cache with 64-bit monotonic access timestamps (`_accessCounter`) and partial EOF byte zeroing.
+
+### OS Lookahead Page Prefetching (`OsPagePrefetch`)
+`OsPagePrefetch` resolves `PrefetchVirtualMemory` (`kernel32.dll`) on Windows and `madvise(..., MADV_WILLNEED)` (`libc.so.6`, page-aligned to 4 KB boundaries) on Linux via unmanaged function pointers, falling back to a safe no-op on other platforms or in non-MMF LRU mode. `CsrGraphStore` exposes coarse single-syscall section APIs (`prefetchOnOpen`, `PrefetchTopology()`, `PrefetchWeights()`, `PrefetchAll()`, `PrefetchFileRange()`, `PrefetchNode()`, and `PrefetchNodes()`) clamped to the mapped view bounds. Per-frontier `OsPagePrefetch` calls inside `CsrGraphSearch` inner BFS/Dijkstra loops were tested and rejected because per-hop syscall transitions regressed cold (`0.46x–0.71x`) and warm (`13.8x` slower) traversal latency.
 
 ## 2. Generation-Tagged Scratch Workspaces & Kernels
 

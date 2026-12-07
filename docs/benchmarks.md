@@ -31,9 +31,9 @@ dotnet run --project benchmarks/Glacier.Graph.Benchmarks/Glacier.Graph.Benchmark
 
 `TraversalScratchWorkspace` eliminates `100.0%` of traversal heap allocations (`4,192 B/op` down to `0 B/op`).
 
-## Cold / Out-of-Core OS Page Prefetch (`PrefetchVirtualMemory` / `madvise`)
+## Cold / Out-of-Core `CsrGraphStore` + `OsPagePrefetch` (`PrefetchVirtualMemory` / `madvise`)
 
-Measured on a freshly unbuffered (`FILE_FLAG_NO_BUFFERING`) `139 MB` NVMe `GCSR` v3 graph (`500,000` nodes, `12,000,000` weighted edges) via `dotnet run --project benchmarks/Glacier.Graph.Benchmarks/Glacier.Graph.Benchmarks.csproj -c Release`:
+Measured via `CsrGraphStore` (`PrefetchTopology()`, `PrefetchWeights()`) backed by `OsPagePrefetch` on a freshly unbuffered (`FILE_FLAG_NO_BUFFERING`) `139 MB` NVMe `GCSR` v3 graph (`500,000` nodes, `12,000,000` weighted edges) using `dotnet run --project benchmarks/Glacier.Graph.Benchmarks/Glacier.Graph.Benchmarks.csproj -c Release`:
 
 | Cold Traversal Workload | Before (No Prefetch) | After (`PrefetchTopology` / `PrefetchWeights`) | Measured Speedup | Warm 10x Avg |
 | :--- | ---: | ---: | ---: | ---: |

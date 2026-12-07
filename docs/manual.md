@@ -77,6 +77,21 @@ Open `CsrGraphStore` in either memory-mapped mode or bounded software LRU page-c
 // Mode A: Direct Memory-Mapped File (zero-copy Span<int> / Span<float> slices)
 using var mmfStore = new CsrGraphStore("graph.csr", useMemoryMapping: true);
 
+// Mode A2: Memory-mapped with automatic OS page prefetch on open
+using var prefetchedStore = new CsrGraphStore(
+    "graph.csr",
+    maxMemoryBytes: 256 * 1024,
+    useMemoryMapping: true,
+    prefetchOnOpen: true);
+
+// Or issue targeted coarse section / node prefetches before cold queries
+if (CsrGraphStore.IsOsPagePrefetchSupported)
+{
+    mmfStore.PrefetchTopology(); // rowOffsets + columnIndices
+    mmfStore.PrefetchWeights();  // edgeWeights
+    mmfStore.PrefetchAll(includeWeights: true);
+}
+
 // Mode B: Fixed 256 KB 4 KB software LRU page cache (out-of-core execution)
 using var pagedStore = new CsrGraphStore("graph.csr", maxMemoryBytes: 256 * 1024, useMemoryMapping: false);
 
@@ -84,7 +99,7 @@ var csrSearch = new CsrGraphSearch(mmfStore);
 List<string> shortest = csrSearch.FindShortestPathDijkstra("Alice", "Carol");
 ```
 
-`CsrGraphStore` also exposes `TryGetNeighbors`, `TryGetNeighborsAndWeights`, `CountCommonNeighbors`, `GetOutwardEdges`, and `IsSorted`.
+`CsrGraphStore` also exposes `TryGetNeighbors`, `TryGetNeighborsAndWeights`, `CountCommonNeighbors`, `GetOutwardEdges`, `IsSorted`, `PrefetchFileRange(offset, byteLength)`, `PrefetchNode(internalId, includeWeights)`, and `PrefetchNodes(internalIds, includeWeights)`. All `Prefetch*` methods clamp ranges to the mapped file bounds and act as safe no-ops in non-MMF LRU mode.
 
 ---
 
