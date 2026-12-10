@@ -2,13 +2,13 @@
 
 # Glacier.Graph
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![.NET 10](https://img.shields.io/badge/.NET-10.0-purple.svg)](https://dotnet.microsoft.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-0891b2.svg)](LICENSE)
+[![.NET 10+](https://img.shields.io/badge/.NET-10%2B-512bd4.svg)](https://dotnet.microsoft.com/)
 [![Native AOT](https://img.shields.io/badge/Native%20AOT-Ready-brightgreen.svg)](https://learn.microsoft.com/dotnet/core/deploying/native-aot/)
 [![NuGet](https://img.shields.io/nuget/v/Glacier.Graph.svg)](https://www.nuget.org/packages/Glacier.Graph/)
-[![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-66fcf1.svg)](https://glaciersoftware.dev/)
+[![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
 
-`Glacier.Graph` is a pure C# in-memory and memory-mapped graph database and traversal library for .NET 10. It stores vertices and directed weighted edges in flat primitive arrays and static Compressed Sparse Row (`GCSR`) files instead of per-node managed heap objects.
+`Glacier.Graph` is a pure C# in-memory and memory-mapped graph database and traversal library for .NET 10+. It stores vertices and directed weighted edges in flat primitive arrays and static Compressed Sparse Row (`GCSR`) files instead of per-node managed heap objects.
 
 It fits knowledge graphs, code dependency indices, and agent memory stores that need sub-millisecond BFS, DFS, Dijkstra, k-hop neighborhoods, or personalized PageRank without GC pressure. A companion `Glacier.Graph.Host` stdio server exposes graph operations to MCP clients with Native AOT JSON serialization.
 
