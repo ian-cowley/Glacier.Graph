@@ -5,6 +5,16 @@
 ## 1. Storage & Compilation Pipeline
 
 ```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {
+  'background': '#0f1014',
+  'primaryColor': '#181a20',
+  'primaryTextColor': '#e5e7eb',
+  'primaryBorderColor': '#06b6d4',
+  'lineColor': '#8b93a3',
+  'secondaryColor': '#131419',
+  'tertiaryColor': '#1e2028',
+  'fontFamily': 'Inter, Segoe UI, sans-serif'
+}}}%%
 flowchart LR
     Mut["AddNode / AddEdge(weight)"] --> FS["GraphStore\n(Forward Star Arrays + RWLock)"]
     FS -- "SaveToDisk (.bin)\nGLGR v2 Compact" --> Bin["GLGR Binary Snapshot"]
@@ -19,7 +29,7 @@ Instead of allocating `Node` and `Edge` reference objects, `GraphStore` stores g
 - `_head[nodeId]`: Head edge slot index for outward edges (`0` when degree is zero).
 - `_to[edgeIdx]`: Target internal node ID.
 - `_relation[edgeIdx]`: Interned relation predicate ID.
-- `_next[edgeIdx]`: Next outward edge index for the source node (`0` terminates the list).
+- `_next[edgeIdx]`: Next outward edge index for the source node (`0` marks the end of the list).
 - `_weights[edgeIdx]`: Finite non-negative `float` weight (rejects `NaN`, `Infinity`, and negative weights).
 - `_nodeMetadata[nodeId]`: Optional node metadata string.
 
