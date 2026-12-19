@@ -585,7 +585,98 @@ namespace Glacier.Graph.Mcp
                 throw new UnauthorizedAccessException($"Graph path '{requestedPath}' resolves outside allowed directory.");
             }
 
+            // Root-down symlink/junction/reparse-point containment check.
+            ValidateNoEscapingReparsePoint(_allowedBaseDirectory, basePrefix, combined, requestedPath, comparison);
+
             return combined;
+        }
+
+        private static void ValidateNoEscapingReparsePoint(
+            string allowedBaseDirectory,
+            string basePrefix,
+            string combined,
+            string requestedPath,
+            StringComparison comparison)
+        {
+            string rel = Path.GetRelativePath(allowedBaseDirectory, combined);
+            if (rel == "." || string.IsNullOrEmpty(rel))
+            {
+                return;
+            }
+
+            string current = allowedBaseDirectory;
+            string[] parts = rel.Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < parts.Length; i++)
+            {
+                current = Path.Combine(current, parts[i]);
+
+                // Never call ResolveLinkTarget on a volume root (e.g. C:\ or /).
+                string? root = Path.GetPathRoot(current);
+                if (string.Equals(current, root, comparison))
+                {
+                    continue;
+                }
+
+                // Check FileAttributes via lstat-equivalent semantics; also catch dangling symlinks
+                // where Path.Exists(current) returns false because the link target does not exist yet.
+                FileAttributes attrs;
+                bool exists;
+                try
+                {
+                    attrs = File.GetAttributes(current);
+                    exists = true;
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    attrs = 0;
+                    exists = false;
+                }
+
+                if (!exists)
+                {
+                    var fi = new FileInfo(current);
+                    var di = new DirectoryInfo(current);
+                    FileSystemInfo? danglingInfo = fi.LinkTarget != null ? fi : (di.LinkTarget != null ? di : null);
+                    if (danglingInfo != null)
+                    {
+                        FileSystemInfo? danglingTarget = danglingInfo.ResolveLinkTarget(returnFinalTarget: true);
+                        if (danglingTarget == null)
+                        {
+                            throw new UnauthorizedAccessException($"Graph path '{requestedPath}' contains an unresolvable dangling symlink.");
+                        }
+
+                        string resolvedDangling = Path.GetFullPath(danglingTarget.FullName);
+                        string trimmedBaseD = allowedBaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                        bool danglingInside = resolvedDangling.StartsWith(basePrefix, comparison)
+                            || string.Equals(resolvedDangling.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), trimmedBaseD, comparison);
+                        if (!danglingInside)
+                        {
+                            throw new UnauthorizedAccessException($"Graph path '{requestedPath}' escapes allowed directory via dangling symlink.");
+                        }
+                    }
+                    break;
+                }
+
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                {
+                    bool isDir = (attrs & FileAttributes.Directory) != 0;
+                    FileSystemInfo info = isDir ? new DirectoryInfo(current) : new FileInfo(current);
+                    FileSystemInfo? target = info.ResolveLinkTarget(returnFinalTarget: true);
+                    if (target == null)
+                    {
+                        throw new UnauthorizedAccessException($"Graph path '{requestedPath}' contains an unresolvable reparse point.");
+                    }
+
+                    string resolvedTarget = Path.GetFullPath(target.FullName);
+                    string trimmedBase = allowedBaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    bool inside = resolvedTarget.StartsWith(basePrefix, comparison)
+                        || string.Equals(resolvedTarget.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), trimmedBase, comparison);
+                    if (!inside)
+                    {
+                        throw new UnauthorizedAccessException($"Graph path '{requestedPath}' escapes allowed directory via symlink or junction.");
+                    }
+                }
+            }
         }
 
         private static string GetRequiredString(JsonElement args, string propertyName)
