@@ -20,9 +20,14 @@
 appsettings*.json
 !appsettings.template.json
 *.env*
+!.env.example
+*.vault
+.vault_pass
 *.pfx
 *.pem
 *.key
+*.p12
+*.secret*
 
 # AI assistant artifacts
 .gemini/

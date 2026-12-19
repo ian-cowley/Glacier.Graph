@@ -5,6 +5,7 @@ using System.IO.MemoryMappedFiles;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 namespace Glacier.Graph.Storage
 {
@@ -33,7 +34,27 @@ namespace Glacier.Graph.Storage
         private MemoryMappedFile? _mmf;
         private MemoryMappedViewAccessor? _accessor;
         private byte* _basePointer;
-        private volatile bool _disposed;
+        private int _disposed;
+        private int _activeMmfReaders;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void EnterMmfAccess()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                throw new ObjectDisposedException(nameof(CsrGraphStore));
+            Interlocked.Increment(ref _activeMmfReaders);
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                Interlocked.Decrement(ref _activeMmfReaders);
+                throw new ObjectDisposedException(nameof(CsrGraphStore));
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void ExitMmfAccess()
+        {
+            Interlocked.Decrement(ref _activeMmfReaders);
+        }
 
         internal readonly long _rowOffsetsStart;
         internal readonly long _columnIndicesStart;
@@ -83,9 +104,16 @@ namespace Glacier.Graph.Storage
 
                     NodeCount = reader.ReadInt32();
                     EdgeCount = reader.ReadInt32();
-                    if (NodeCount < 0 || EdgeCount < 0)
+                    if (NodeCount < 0 || EdgeCount < 0 || NodeCount > int.MaxValue - 2)
                     {
-                        throw new InvalidDataException("Corrupt CSR Graph header: negative node or edge count.");
+                        throw new InvalidDataException("Corrupt CSR Graph header: invalid node or edge count.");
+                    }
+
+                    long minArrayBytes = checked(((long)NodeCount + 2L) * sizeof(int) + (long)EdgeCount * (version >= 2 ? 12L : 8L));
+                    if (minArrayBytes > _fileLength - _fs.Position)
+                    {
+                        throw new InvalidDataException(
+                            $"Truncated or corrupt CSR Graph header: arrays require at least {minArrayBytes} bytes, remaining {_fileLength - _fs.Position}.");
                     }
 
                     if (version >= 3)
@@ -140,9 +168,9 @@ namespace Glacier.Graph.Storage
 
                     // Read String Metadata (only retain active slots 0..NodeCount)
                     int serializedMetadataSlots = reader.ReadInt32();
-                    if (serializedMetadataSlots < 0)
+                    if (serializedMetadataSlots < 0 || serializedMetadataSlots > _fileLength - _fs.Position)
                     {
-                        throw new InvalidDataException("Corrupt CSR Graph header: negative metadata slot count.");
+                        throw new InvalidDataException("Corrupt CSR Graph header: invalid metadata slot count.");
                     }
 
                     _nodeMetadata = new string[NodeCount + 1];
@@ -163,15 +191,15 @@ namespace Glacier.Graph.Storage
                 }
 
                 _rowOffsetsStart = _fs.Position;
-                _columnIndicesStart = _rowOffsetsStart + (long)(NodeCount + 2) * sizeof(int);
-                _edgeRelationsStart = _columnIndicesStart + (long)EdgeCount * sizeof(int);
+                _columnIndicesStart = checked(_rowOffsetsStart + ((long)NodeCount + 2L) * sizeof(int));
+                _edgeRelationsStart = checked(_columnIndicesStart + (long)EdgeCount * sizeof(int));
                 _edgeWeightsStart = version >= 2
-                    ? _edgeRelationsStart + (long)EdgeCount * sizeof(int)
+                    ? checked(_edgeRelationsStart + (long)EdgeCount * sizeof(int))
                     : -1L;
 
                 long requiredLength = version >= 2
-                    ? _edgeWeightsStart + (long)EdgeCount * sizeof(float)
-                    : _edgeRelationsStart + (long)EdgeCount * sizeof(int);
+                    ? checked(_edgeWeightsStart + (long)EdgeCount * sizeof(float))
+                    : checked(_edgeRelationsStart + (long)EdgeCount * sizeof(int));
 
                 if (_fileLength < requiredLength)
                 {
@@ -280,7 +308,7 @@ namespace Glacier.Graph.Storage
 
         internal int ReadInt32(long offset)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
             if (offset < 0 || offset + sizeof(int) > _fileLength)
             {
@@ -321,27 +349,27 @@ namespace Glacier.Graph.Storage
         public int GetExternalToInternalId(string externalId)
         {
             ArgumentNullException.ThrowIfNull(externalId);
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             return _externalToInternalId.TryGetValue(externalId, out int val) ? val : 0;
         }
 
         public bool TryGetInternalId(string externalId, out int internalId)
         {
             ArgumentNullException.ThrowIfNull(externalId);
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             return _externalToInternalId.TryGetValue(externalId, out internalId);
         }
 
         public string GetExternalId(int internalId)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             return _internalToExternalId.TryGetValue(internalId, out string? val) && val != null ? val : string.Empty;
         }
 
         public string GetNodeMetadata(string externalId)
         {
             ArgumentNullException.ThrowIfNull(externalId);
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             return _externalToInternalId.TryGetValue(externalId, out int id)
                 ? GetNodeMetadataByInternalId(id)
                 : string.Empty;
@@ -349,7 +377,7 @@ namespace Glacier.Graph.Storage
 
         public string GetNodeMetadataByInternalId(int internalId)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (internalId <= 0 || internalId > NodeCount || internalId >= _nodeMetadata.Length)
             {
                 return string.Empty;
@@ -359,14 +387,14 @@ namespace Glacier.Graph.Storage
 
         public string GetRelationType(int relationId)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             return _relationTypeNames.TryGetValue(relationId, out string? name) && name != null ? name : string.Empty;
         }
 
         public int GetRelationId(string relationType)
         {
             ArgumentNullException.ThrowIfNull(relationType);
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             return _relationTypes.TryGetValue(relationType, out int id) ? id : 0;
         }
 
@@ -381,48 +409,60 @@ namespace Glacier.Graph.Storage
 
         public bool TryGetNeighbors(int internalId, out ReadOnlySpan<int> neighbors)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-
-            if (_basePointer != null && internalId > 0 && internalId <= NodeCount)
+            EnterMmfAccess();
+            try
             {
-                int* pRowOffsets = (int*)(_basePointer + _rowOffsetsStart);
-                int startIdx = pRowOffsets[internalId];
-                int endIdx = pRowOffsets[internalId + 1];
-                ValidateEdgeSliceBounds(startIdx, endIdx);
+                if (_basePointer != null && internalId > 0 && internalId <= NodeCount)
+                {
+                    int* pRowOffsets = (int*)(_basePointer + _rowOffsetsStart);
+                    int startIdx = pRowOffsets[internalId];
+                    int endIdx = pRowOffsets[internalId + 1];
+                    ValidateEdgeSliceBounds(startIdx, endIdx);
 
-                neighbors = new ReadOnlySpan<int>((int*)(_basePointer + _columnIndicesStart) + startIdx, endIdx - startIdx);
-                return true;
+                    neighbors = new ReadOnlySpan<int>((int*)(_basePointer + _columnIndicesStart) + startIdx, endIdx - startIdx);
+                    return true;
+                }
+
+                neighbors = default;
+                return false;
             }
-
-            neighbors = default;
-            return false;
+            finally
+            {
+                ExitMmfAccess();
+            }
         }
 
         public bool TryGetNeighborsAndWeights(int internalId, out ReadOnlySpan<int> neighbors, out ReadOnlySpan<float> weights)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-
-            if (_basePointer != null && _edgeWeightsStart >= 0 && internalId > 0 && internalId <= NodeCount)
+            EnterMmfAccess();
+            try
             {
-                int* pRowOffsets = (int*)(_basePointer + _rowOffsetsStart);
-                int startIdx = pRowOffsets[internalId];
-                int endIdx = pRowOffsets[internalId + 1];
-                ValidateEdgeSliceBounds(startIdx, endIdx);
+                if (_basePointer != null && _edgeWeightsStart >= 0 && internalId > 0 && internalId <= NodeCount)
+                {
+                    int* pRowOffsets = (int*)(_basePointer + _rowOffsetsStart);
+                    int startIdx = pRowOffsets[internalId];
+                    int endIdx = pRowOffsets[internalId + 1];
+                    ValidateEdgeSliceBounds(startIdx, endIdx);
 
-                int count = endIdx - startIdx;
-                neighbors = new ReadOnlySpan<int>((int*)(_basePointer + _columnIndicesStart) + startIdx, count);
-                weights = new ReadOnlySpan<float>((float*)(_basePointer + _edgeWeightsStart) + startIdx, count);
-                return true;
+                    int count = endIdx - startIdx;
+                    neighbors = new ReadOnlySpan<int>((int*)(_basePointer + _columnIndicesStart) + startIdx, count);
+                    weights = new ReadOnlySpan<float>((float*)(_basePointer + _edgeWeightsStart) + startIdx, count);
+                    return true;
+                }
+
+                neighbors = default;
+                weights = default;
+                return false;
             }
-
-            neighbors = default;
-            weights = default;
-            return false;
+            finally
+            {
+                ExitMmfAccess();
+            }
         }
 
         public ReadOnlySpan<int> GetRowOffsetsSpan()
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (_basePointer != null)
             {
                 return new ReadOnlySpan<int>((int*)(_basePointer + _rowOffsetsStart), NodeCount + 2);
@@ -432,7 +472,7 @@ namespace Glacier.Graph.Storage
 
         public ReadOnlySpan<int> GetColumnIndicesSpan()
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (_basePointer != null)
             {
                 return new ReadOnlySpan<int>((int*)(_basePointer + _columnIndicesStart), EdgeCount);
@@ -442,7 +482,7 @@ namespace Glacier.Graph.Storage
 
         public ReadOnlySpan<int> GetEdgeRelationsSpan()
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (_basePointer != null)
             {
                 return new ReadOnlySpan<int>((int*)(_basePointer + _edgeRelationsStart), EdgeCount);
@@ -452,7 +492,7 @@ namespace Glacier.Graph.Storage
 
         public ReadOnlySpan<float> GetEdgeWeightsSpan()
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (_basePointer != null && _edgeWeightsStart >= 0)
             {
                 return new ReadOnlySpan<float>((float*)(_basePointer + _edgeWeightsStart), EdgeCount);
@@ -462,28 +502,35 @@ namespace Glacier.Graph.Storage
 
         public int GetNodeDegree(int internalId)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (internalId <= 0 || internalId > NodeCount) return 0;
-
-            if (_basePointer != null)
+            EnterMmfAccess();
+            try
             {
-                int* pRowOffsets = (int*)(_basePointer + _rowOffsetsStart);
-                int startIdx = pRowOffsets[internalId];
-                int endIdx = pRowOffsets[internalId + 1];
-                ValidateEdgeSliceBounds(startIdx, endIdx);
-                return endIdx - startIdx;
-            }
+                if (internalId <= 0 || internalId > NodeCount) return 0;
 
-            long rowOffsetPos = _rowOffsetsStart + (long)internalId * sizeof(int);
-            int s = ReadInt32(rowOffsetPos);
-            int e = ReadInt32(rowOffsetPos + sizeof(int));
-            ValidateEdgeSliceBounds(s, e);
-            return e - s;
+                if (_basePointer != null)
+                {
+                    int* pRowOffsets = (int*)(_basePointer + _rowOffsetsStart);
+                    int startIdx = pRowOffsets[internalId];
+                    int endIdx = pRowOffsets[internalId + 1];
+                    ValidateEdgeSliceBounds(startIdx, endIdx);
+                    return endIdx - startIdx;
+                }
+
+                long rowOffsetPos = _rowOffsetsStart + (long)internalId * sizeof(int);
+                int s = ReadInt32(rowOffsetPos);
+                int e = ReadInt32(rowOffsetPos + sizeof(int));
+                ValidateEdgeSliceBounds(s, e);
+                return e - s;
+            }
+            finally
+            {
+                ExitMmfAccess();
+            }
         }
 
         public bool ContainsNeighbor(int internalId, int targetNeighborId)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (internalId <= 0 || internalId > NodeCount) return false;
 
             if (TryGetNeighbors(internalId, out var neighbors))
@@ -502,7 +549,7 @@ namespace Glacier.Graph.Storage
 
         public void ComputeDegrees(int startNode, Span<int> destination)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (destination.Length == 0) return;
 
             ArgumentOutOfRangeException.ThrowIfLessThan(startNode, 0);
@@ -528,7 +575,7 @@ namespace Glacier.Graph.Storage
 
         public int CountCommonNeighbors(int nodeA, int nodeB, bool isSorted = false)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (nodeA <= 0 || nodeA > NodeCount || nodeB <= 0 || nodeB > NodeCount)
             {
                 return 0;
@@ -588,14 +635,14 @@ namespace Glacier.Graph.Storage
 
         public CsrEdgeEnumerator GetOutwardEdges(string externalId)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             int internalId = GetExternalToInternalId(externalId);
             return GetOutwardEdgesByInternalId(internalId);
         }
 
         public CsrEdgeEnumerator GetOutwardEdgesByInternalId(int internalId)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
             if (internalId <= 0 || internalId > NodeCount)
             {
@@ -624,7 +671,7 @@ namespace Glacier.Graph.Storage
         /// </summary>
         public void PrefetchTopology()
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (_basePointer == null) return;
             long len = _edgeRelationsStart - _rowOffsetsStart;
             if (len > 0)
@@ -638,7 +685,7 @@ namespace Glacier.Graph.Storage
         /// </summary>
         public void PrefetchWeights()
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (_basePointer == null || _edgeWeightsStart < 0) return;
             long len = _fileLength - _edgeWeightsStart;
             if (len > 0)
@@ -653,7 +700,7 @@ namespace Glacier.Graph.Storage
         /// </summary>
         public void PrefetchAll(bool includeWeights = true)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (_basePointer == null) return;
 
             if (includeWeights)
@@ -673,14 +720,21 @@ namespace Glacier.Graph.Storage
         /// </summary>
         public void PrefetchFileRange(long offset, long byteLength)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_basePointer == null || byteLength <= 0 || offset >= _fileLength) return;
-
-            long clampedOffset = Math.Max(0L, offset);
-            long clampedLen = Math.Min(byteLength, _fileLength - clampedOffset);
-            if (clampedLen > 0)
+            EnterMmfAccess();
+            try
             {
-                OsPagePrefetch.PrefetchRange(_basePointer + clampedOffset, (ulong)clampedLen);
+                if (_basePointer == null || byteLength <= 0 || offset >= _fileLength) return;
+
+                long clampedOffset = Math.Max(0L, offset);
+                long clampedLen = Math.Min(byteLength, _fileLength - clampedOffset);
+                if (clampedLen > 0)
+                {
+                    OsPagePrefetch.PrefetchRange(_basePointer + clampedOffset, (ulong)clampedLen);
+                }
+            }
+            finally
+            {
+                ExitMmfAccess();
             }
         }
 
@@ -690,35 +744,42 @@ namespace Glacier.Graph.Storage
         /// </summary>
         public void PrefetchNode(int internalId, bool includeWeights = false)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_basePointer == null || internalId <= 0 || internalId > NodeCount) return;
-
-            int* pRowOffsets = (int*)(_basePointer + _rowOffsetsStart);
-            int startIdx = pRowOffsets[internalId];
-            int endIdx = pRowOffsets[internalId + 1];
-            if (startIdx < 0 || endIdx <= startIdx || endIdx > EdgeCount) return;
-
-            long edgeCount = endIdx - startIdx;
-            if (includeWeights && _edgeWeightsStart >= 0)
+            EnterMmfAccess();
+            try
             {
-                OsPagePrefetch.Win32MemoryRangeEntry* entries = stackalloc OsPagePrefetch.Win32MemoryRangeEntry[2];
-                entries[0] = new OsPagePrefetch.Win32MemoryRangeEntry
+                if (_basePointer == null || internalId <= 0 || internalId > NodeCount) return;
+
+                int* pRowOffsets = (int*)(_basePointer + _rowOffsetsStart);
+                int startIdx = pRowOffsets[internalId];
+                int endIdx = pRowOffsets[internalId + 1];
+                if (startIdx < 0 || endIdx <= startIdx || endIdx > EdgeCount) return;
+
+                long edgeCount = endIdx - startIdx;
+                if (includeWeights && _edgeWeightsStart >= 0)
                 {
-                    VirtualAddress = (IntPtr)(_basePointer + _columnIndicesStart + (long)startIdx * sizeof(int)),
-                    NumberOfBytes = (nuint)(edgeCount * sizeof(int))
-                };
-                entries[1] = new OsPagePrefetch.Win32MemoryRangeEntry
+                    OsPagePrefetch.Win32MemoryRangeEntry* entries = stackalloc OsPagePrefetch.Win32MemoryRangeEntry[2];
+                    entries[0] = new OsPagePrefetch.Win32MemoryRangeEntry
+                    {
+                        VirtualAddress = (IntPtr)(_basePointer + _columnIndicesStart + (long)startIdx * sizeof(int)),
+                        NumberOfBytes = (nuint)(edgeCount * sizeof(int))
+                    };
+                    entries[1] = new OsPagePrefetch.Win32MemoryRangeEntry
+                    {
+                        VirtualAddress = (IntPtr)(_basePointer + _edgeWeightsStart + (long)startIdx * sizeof(float)),
+                        NumberOfBytes = (nuint)(edgeCount * sizeof(float))
+                    };
+                    OsPagePrefetch.PrefetchRanges(entries, 2);
+                }
+                else
                 {
-                    VirtualAddress = (IntPtr)(_basePointer + _edgeWeightsStart + (long)startIdx * sizeof(float)),
-                    NumberOfBytes = (nuint)(edgeCount * sizeof(float))
-                };
-                OsPagePrefetch.PrefetchRanges(entries, 2);
+                    OsPagePrefetch.PrefetchRange(
+                        _basePointer + _columnIndicesStart + (long)startIdx * sizeof(int),
+                        (ulong)(edgeCount * sizeof(int)));
+                }
             }
-            else
+            finally
             {
-                OsPagePrefetch.PrefetchRange(
-                    _basePointer + _columnIndicesStart + (long)startIdx * sizeof(int),
-                    (ulong)(edgeCount * sizeof(int)));
+                ExitMmfAccess();
             }
         }
 
@@ -727,51 +788,58 @@ namespace Glacier.Graph.Storage
         /// </summary>
         public void PrefetchNodes(ReadOnlySpan<int> internalIds, bool includeWeights = false)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_basePointer == null || internalIds.IsEmpty || !OsPagePrefetch.IsSupported) return;
-
-            const int MaxBatchEntries = 64;
-            OsPagePrefetch.Win32MemoryRangeEntry* entries = stackalloc OsPagePrefetch.Win32MemoryRangeEntry[MaxBatchEntries];
-            int entryCount = 0;
-            int* pRowOffsets = (int*)(_basePointer + _rowOffsetsStart);
-            bool withWeights = includeWeights && _edgeWeightsStart >= 0;
-
-            for (int i = 0; i < internalIds.Length; i++)
+            EnterMmfAccess();
+            try
             {
-                int id = internalIds[i];
-                if (id <= 0 || id > NodeCount) continue;
+                if (_basePointer == null || internalIds.IsEmpty || !OsPagePrefetch.IsSupported) return;
 
-                int startIdx = pRowOffsets[id];
-                int endIdx = pRowOffsets[id + 1];
-                if (startIdx < 0 || endIdx <= startIdx || endIdx > EdgeCount) continue;
+                const int MaxBatchEntries = 64;
+                OsPagePrefetch.Win32MemoryRangeEntry* entries = stackalloc OsPagePrefetch.Win32MemoryRangeEntry[MaxBatchEntries];
+                int entryCount = 0;
+                int* pRowOffsets = (int*)(_basePointer + _rowOffsetsStart);
+                bool withWeights = includeWeights && _edgeWeightsStart >= 0;
 
-                long bytes = (long)(endIdx - startIdx) * sizeof(int);
-                int needed = withWeights ? 2 : 1;
-                if (entryCount + needed > MaxBatchEntries)
+                for (int i = 0; i < internalIds.Length; i++)
                 {
-                    OsPagePrefetch.PrefetchRanges(entries, entryCount);
-                    entryCount = 0;
-                }
+                    int id = internalIds[i];
+                    if (id <= 0 || id > NodeCount) continue;
 
-                entries[entryCount++] = new OsPagePrefetch.Win32MemoryRangeEntry
-                {
-                    VirtualAddress = (IntPtr)(_basePointer + _columnIndicesStart + (long)startIdx * sizeof(int)),
-                    NumberOfBytes = (nuint)bytes
-                };
+                    int startIdx = pRowOffsets[id];
+                    int endIdx = pRowOffsets[id + 1];
+                    if (startIdx < 0 || endIdx <= startIdx || endIdx > EdgeCount) continue;
 
-                if (withWeights)
-                {
+                    long bytes = (long)(endIdx - startIdx) * sizeof(int);
+                    int needed = withWeights ? 2 : 1;
+                    if (entryCount + needed > MaxBatchEntries)
+                    {
+                        OsPagePrefetch.PrefetchRanges(entries, entryCount);
+                        entryCount = 0;
+                    }
+
                     entries[entryCount++] = new OsPagePrefetch.Win32MemoryRangeEntry
                     {
-                        VirtualAddress = (IntPtr)(_basePointer + _edgeWeightsStart + (long)startIdx * sizeof(float)),
+                        VirtualAddress = (IntPtr)(_basePointer + _columnIndicesStart + (long)startIdx * sizeof(int)),
                         NumberOfBytes = (nuint)bytes
                     };
+
+                    if (withWeights)
+                    {
+                        entries[entryCount++] = new OsPagePrefetch.Win32MemoryRangeEntry
+                        {
+                            VirtualAddress = (IntPtr)(_basePointer + _edgeWeightsStart + (long)startIdx * sizeof(float)),
+                            NumberOfBytes = (nuint)((long)(endIdx - startIdx) * sizeof(float))
+                        };
+                    }
+                }
+
+                if (entryCount > 0)
+                {
+                    OsPagePrefetch.PrefetchRanges(entries, entryCount);
                 }
             }
-
-            if (entryCount > 0)
+            finally
             {
-                OsPagePrefetch.PrefetchRanges(entries, entryCount);
+                ExitMmfAccess();
             }
         }
 
@@ -780,41 +848,54 @@ namespace Glacier.Graph.Storage
         /// </summary>
         internal void PrefetchRowOffsets(ReadOnlySpan<int> internalIds)
         {
-            if (_basePointer == null || internalIds.IsEmpty || !OsPagePrefetch.IsSupported) return;
-
-            const int MaxBatchEntries = 64;
-            OsPagePrefetch.Win32MemoryRangeEntry* entries = stackalloc OsPagePrefetch.Win32MemoryRangeEntry[MaxBatchEntries];
-            int entryCount = 0;
-            byte* rowBase = _basePointer + _rowOffsetsStart;
-
-            for (int i = 0; i < internalIds.Length; i++)
+            EnterMmfAccess();
+            try
             {
-                int id = internalIds[i];
-                if (id <= 0 || id > NodeCount) continue;
+                if (_basePointer == null || internalIds.IsEmpty || !OsPagePrefetch.IsSupported) return;
 
-                if (entryCount == MaxBatchEntries)
+                const int MaxBatchEntries = 64;
+                OsPagePrefetch.Win32MemoryRangeEntry* entries = stackalloc OsPagePrefetch.Win32MemoryRangeEntry[MaxBatchEntries];
+                int entryCount = 0;
+                byte* rowBase = _basePointer + _rowOffsetsStart;
+
+                for (int i = 0; i < internalIds.Length; i++)
                 {
-                    OsPagePrefetch.PrefetchRanges(entries, entryCount);
-                    entryCount = 0;
+                    int id = internalIds[i];
+                    if (id <= 0 || id > NodeCount) continue;
+
+                    if (entryCount == MaxBatchEntries)
+                    {
+                        OsPagePrefetch.PrefetchRanges(entries, entryCount);
+                        entryCount = 0;
+                    }
+
+                    entries[entryCount++] = new OsPagePrefetch.Win32MemoryRangeEntry
+                    {
+                        VirtualAddress = (IntPtr)(rowBase + (long)id * sizeof(int)),
+                        NumberOfBytes = 2 * sizeof(int)
+                    };
                 }
 
-                entries[entryCount++] = new OsPagePrefetch.Win32MemoryRangeEntry
+                if (entryCount > 0)
                 {
-                    VirtualAddress = (IntPtr)(rowBase + (long)id * sizeof(int)),
-                    NumberOfBytes = 2 * sizeof(int)
-                };
+                    OsPagePrefetch.PrefetchRanges(entries, entryCount);
+                }
             }
-
-            if (entryCount > 0)
+            finally
             {
-                OsPagePrefetch.PrefetchRanges(entries, entryCount);
+                ExitMmfAccess();
             }
         }
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+
+            var spin = new System.Threading.SpinWait();
+            while (Volatile.Read(ref _activeMmfReaders) > 0)
+            {
+                spin.SpinOnce();
+            }
 
             lock (_lock)
             {
@@ -843,7 +924,7 @@ namespace Glacier.Graph.Storage
             public CsrEdgeEnumerator(CsrGraphStore store, int startIndex, int endIndex)
             {
                 ArgumentNullException.ThrowIfNull(store);
-                ObjectDisposedException.ThrowIf(store._disposed, store);
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref store._disposed) != 0, store);
 
                 _store = store;
                 _currentIndex = startIndex;
@@ -869,7 +950,7 @@ namespace Glacier.Graph.Storage
             public bool MoveNext()
             {
                 if (_store == null) return false;
-                ObjectDisposedException.ThrowIf(_store._disposed, _store);
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _store._disposed) != 0, _store);
                 return _currentIndex < _endIndex;
             }
 
@@ -878,10 +959,17 @@ namespace Glacier.Graph.Storage
                 get
                 {
                     if (_store == null) throw new InvalidOperationException("Enumerator is uninitialized.");
-                    ObjectDisposedException.ThrowIf(_store._disposed, _store);
-                    return _pColumns != null
-                        ? _pColumns[_currentIndex]
-                        : _store.ReadInt32(_store._columnIndicesStart + (long)_currentIndex * sizeof(int));
+                    _store.EnterMmfAccess();
+                    try
+                    {
+                        return _pColumns != null
+                            ? _pColumns[_currentIndex]
+                            : _store.ReadInt32(_store._columnIndicesStart + (long)_currentIndex * sizeof(int));
+                    }
+                    finally
+                    {
+                        _store.ExitMmfAccess();
+                    }
                 }
             }
 
@@ -890,10 +978,17 @@ namespace Glacier.Graph.Storage
                 get
                 {
                     if (_store == null) throw new InvalidOperationException("Enumerator is uninitialized.");
-                    ObjectDisposedException.ThrowIf(_store._disposed, _store);
-                    return _pRelations != null
-                        ? _pRelations[_currentIndex]
-                        : _store.ReadInt32(_store._edgeRelationsStart + (long)_currentIndex * sizeof(int));
+                    _store.EnterMmfAccess();
+                    try
+                    {
+                        return _pRelations != null
+                            ? _pRelations[_currentIndex]
+                            : _store.ReadInt32(_store._edgeRelationsStart + (long)_currentIndex * sizeof(int));
+                    }
+                    finally
+                    {
+                        _store.ExitMmfAccess();
+                    }
                 }
             }
 
@@ -902,19 +997,26 @@ namespace Glacier.Graph.Storage
                 get
                 {
                     if (_store == null) throw new InvalidOperationException("Enumerator is uninitialized.");
-                    ObjectDisposedException.ThrowIf(_store._disposed, _store);
-                    return !_hasWeights
-                        ? 1.0f
-                        : (_pWeights != null
-                            ? _pWeights[_currentIndex]
-                            : _store.ReadSingle(_store._edgeWeightsStart + (long)_currentIndex * sizeof(float)));
+                    _store.EnterMmfAccess();
+                    try
+                    {
+                        return !_hasWeights
+                            ? 1.0f
+                            : (_pWeights != null
+                                ? _pWeights[_currentIndex]
+                                : _store.ReadSingle(_store._edgeWeightsStart + (long)_currentIndex * sizeof(float)));
+                    }
+                    finally
+                    {
+                        _store.ExitMmfAccess();
+                    }
                 }
             }
 
             public void Advance()
             {
                 if (_store == null) return;
-                ObjectDisposedException.ThrowIf(_store._disposed, _store);
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _store._disposed) != 0, _store);
                 _currentIndex++;
             }
         }

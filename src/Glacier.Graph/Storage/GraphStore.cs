@@ -216,6 +216,14 @@ namespace Glacier.Graph.Storage
                     throw new InvalidDataException("Corrupt Glacier Graph header: active count exceeds serialized slot capacity.");
                 }
 
+                long remainingBytes = fs.Length - fs.Position;
+                long minPayloadBytes = checked((long)nodeCap * 5L + (long)edgeCap * (version >= 2 ? 16L : 12L));
+                if (minPayloadBytes > remainingBytes)
+                {
+                    throw new InvalidDataException(
+                        $"Truncated or corrupt Glacier Graph header: capacities ({nodeCap}, {edgeCap}) require at least {minPayloadBytes} bytes, remaining {remainingBytes}.");
+                }
+
                 int initialNodeCap = Math.Max(16, nodeCap > 0 ? nodeCap - 1 : 0);
                 int initialEdgeCap = Math.Max(16, edgeCap > 0 ? edgeCap - 1 : 0);
 

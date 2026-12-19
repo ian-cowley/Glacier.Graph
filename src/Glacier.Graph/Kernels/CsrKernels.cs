@@ -496,7 +496,8 @@ public static class CsrKernels
                 int u = seedEntities[s];
                 if (u >= 1 && u <= nodeCount)
                 {
-                    float w = (s < seedWeights.Length && seedWeights[s] > 0f) ? seedWeights[s] : 1.0f;
+                    float rawW = s < seedWeights.Length ? seedWeights[s] : 1.0f;
+                    float w = (float.IsFinite(rawW) && rawW > 0f) ? rawW : 1.0f;
                     p0[u] += w;
                     totalSeedWeight += w;
                 }
@@ -708,10 +709,29 @@ public static class CsrKernels
         float tolerance = 1e-6f)
     {
         if (nodeCount <= 0) return;
+        if (nodeCount == int.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(nodeCount), "nodeCount must be less than int.MaxValue.");
+        if (!float.IsFinite(alpha) || alpha < 0f || alpha > 1f)
+            throw new ArgumentOutOfRangeException(nameof(alpha), alpha, "alpha must be finite and in [0, 1].");
+        if (maxIterations < 0)
+            throw new ArgumentOutOfRangeException(nameof(maxIterations), maxIterations, "maxIterations must be non-negative.");
+        if (!float.IsFinite(tolerance) || tolerance < 0f)
+            throw new ArgumentOutOfRangeException(nameof(tolerance), tolerance, "tolerance must be finite and non-negative.");
         if (rowOffsets.Length < nodeCount + 2)
             throw new ArgumentException("rowOffsets length must be >= nodeCount + 2.");
         if (pprScoresOut.Length < nodeCount + 1)
             throw new ArgumentException("pprScoresOut length must be >= nodeCount + 1.");
+
+        bool hasWeights = !edgeWeights.IsEmpty;
+        for (int u = 1; u <= nodeCount; u++)
+        {
+            int start = rowOffsets[u];
+            int end = rowOffsets[u + 1];
+            if (start < 0 || end < start || end > columnIndices.Length)
+                throw new ArgumentException($"CSR rowOffsets[{u}..{u + 1}] = [{start}..{end}) out of bounds for columnIndices.Length={columnIndices.Length}.");
+            if (hasWeights && end > edgeWeights.Length)
+                throw new ArgumentException($"CSR rowOffsets[{u}..{u + 1}] = [{start}..{end}) out of bounds for edgeWeights.Length={edgeWeights.Length}.");
+        }
 
         pprScoresOut.Clear();
 
@@ -742,7 +762,8 @@ public static class CsrKernels
                 int u = seedEntities[s];
                 if (u >= 1 && u <= nodeCount)
                 {
-                    float w = (s < seedWeights.Length && seedWeights[s] > 0f) ? seedWeights[s] : 1.0f;
+                    float rawW = s < seedWeights.Length ? seedWeights[s] : 1.0f;
+                    float w = (float.IsFinite(rawW) && rawW > 0f) ? rawW : 1.0f;
                     p0[u] += w;
                     totalSeedWeight += w;
                 }
@@ -771,7 +792,6 @@ public static class CsrKernels
             p0.CopyTo(pCurr);
 
             // 2. Precompute out-degrees and inverse weights
-            bool hasWeights = !edgeWeights.IsEmpty;
             for (int u = 1; u <= nodeCount; u++)
             {
                 int start = rowOffsets[u];
@@ -792,9 +812,13 @@ public static class CsrKernels
                     float wSum = 0f;
                     for (int k = start; k < end; k++)
                     {
-                        wSum += edgeWeights[k];
+                        float ew = edgeWeights[k];
+                        if (float.IsFinite(ew) && ew > 0f)
+                        {
+                            wSum += ew;
+                        }
                     }
-                    if (wSum > 0f)
+                    if (float.IsFinite(wSum) && wSum > 0f)
                     {
                         invOut[u] = 1.0f / wSum;
                     }
@@ -880,9 +904,10 @@ public static class CsrKernels
                         for (int k = start; k < end; k++)
                         {
                             int v = columnIndices[k];
-                            if (v >= 1 && v <= nodeCount)
+                            float ew = edgeWeights[k];
+                            if (v >= 1 && v <= nodeCount && float.IsFinite(ew) && ew > 0f)
                             {
-                                pNext[v] += coeff * edgeWeights[k];
+                                pNext[v] += coeff * ew;
                             }
                         }
                     }
