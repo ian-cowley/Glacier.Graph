@@ -381,11 +381,11 @@ public class RemediationComplianceTests : IDisposable
             Assert.Equal("1.3.0", initDoc.RootElement.GetProperty("result").GetProperty("serverInfo").GetProperty("version").GetString());
         }
 
-        // Verify tools/list response (id=2)
+        // Verify tools/list response (id=2): 7 core graph tools + 5 CodeGraph tools
         using (var listDoc = JsonDocument.Parse(lines[1]))
         {
             var tools = listDoc.RootElement.GetProperty("result").GetProperty("tools");
-            Assert.Equal(7, tools.GetArrayLength());
+            Assert.Equal(12, tools.GetArrayLength());
         }
 
         // Verify ping response (id=3)

@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
+using Glacier.Graph.CodeGraph;
 using Glacier.Graph.Storage;
 using Glacier.Graph.Traversal;
 
@@ -29,9 +30,11 @@ namespace Glacier.Graph.Mcp
         private readonly bool _ownsIo;
         private readonly bool _debugLoggingEnabled;
         private readonly string _allowedBaseDirectory;
+        private readonly string _allowedCodeRoot;
         private volatile bool _disposed;
 
         internal string AllowedBaseDirectory => _allowedBaseDirectory;
+        internal string AllowedCodeRoot => _allowedCodeRoot;
 
         public static string ResolveDefaultBaseDirectory()
         {
@@ -67,7 +70,12 @@ namespace Glacier.Graph.Mcp
         }
 
         public GraphMcpServer(GraphStore store, GraphSearch search, TextReader reader, TextWriter writer, string? allowedBaseDirectory = null)
-            : this(store, search, reader, writer, allowedBaseDirectory, ownsIo: false)
+            : this(store, search, reader, writer, allowedBaseDirectory, ownsIo: false, allowedCodeRoot: null)
+        {
+        }
+
+        public GraphMcpServer(GraphStore store, GraphSearch search, TextReader reader, TextWriter writer, string? allowedBaseDirectory, string? allowedCodeRoot)
+            : this(store, search, reader, writer, allowedBaseDirectory, ownsIo: false, allowedCodeRoot: allowedCodeRoot)
         {
         }
 
@@ -77,7 +85,8 @@ namespace Glacier.Graph.Mcp
             TextReader reader,
             TextWriter writer,
             string? allowedBaseDirectory,
-            bool ownsIo)
+            bool ownsIo,
+            string? allowedCodeRoot = null)
         {
             _store = store ?? throw new ArgumentNullException(nameof(store));
             _search = search ?? throw new ArgumentNullException(nameof(search));
@@ -91,6 +100,13 @@ namespace Glacier.Graph.Mcp
             _allowedBaseDirectory = !string.IsNullOrWhiteSpace(baseDir)
                 ? Path.GetFullPath(baseDir)
                 : ResolveDefaultBaseDirectory();
+
+            string? codeDir = !string.IsNullOrWhiteSpace(allowedCodeRoot)
+                ? allowedCodeRoot
+                : Environment.GetEnvironmentVariable("GLACIER_GRAPH_CODE_DIR");
+            _allowedCodeRoot = !string.IsNullOrWhiteSpace(codeDir)
+                ? Path.GetFullPath(codeDir)
+                : _allowedBaseDirectory;
 
             string? debugEnv = Environment.GetEnvironmentVariable("GLACIER_GRAPH_MCP_DEBUG");
             _debugLoggingEnabled = string.Equals(debugEnv, "1", StringComparison.OrdinalIgnoreCase)
@@ -358,6 +374,85 @@ namespace Glacier.Graph.Mcp
                             Type = "object",
                             Properties = new Dictionary<string, McpPropertySchema>()
                         }
+                    },
+                    new McpToolDefinition
+                    {
+                        Name = "index_codebase",
+                        Description = "Indexes a local multi-language codebase (C#, Python, TS/JS, Rust, C/C++/CUDA/HIP) into the graph store for fast symbol, caller, and impact queries.",
+                        InputSchema = new McpInputSchema
+                        {
+                            Type = "object",
+                            Properties = new Dictionary<string, McpPropertySchema>
+                            {
+                                ["rootPath"] = new() { Type = "string", Description = "Directory path inside GLACIER_GRAPH_CODE_DIR (or GLACIER_GRAPH_DATA_DIR) to index." },
+                                ["maxFiles"] = new() { Type = "integer", Description = "Optional maximum number of source files to scan (default 10000)." },
+                                ["replaceExisting"] = new() { Type = "boolean", Description = "When true (default), atomically replaces the current graph with the freshly indexed code graph." },
+                                ["savePath"] = new() { Type = "string", Description = "Optional file path inside GLACIER_GRAPH_DATA_DIR to persist the indexed graph." }
+                            },
+                            Required = ["rootPath"]
+                        }
+                    },
+                    new McpToolDefinition
+                    {
+                        Name = "find_symbol",
+                        Description = "Searches indexed code symbols by name, qualified name, or file path.",
+                        InputSchema = new McpInputSchema
+                        {
+                            Type = "object",
+                            Properties = new Dictionary<string, McpPropertySchema>
+                            {
+                                ["query"] = new() { Type = "string", Description = "Symbol name, qualified name, or partial file path." },
+                                ["kind"] = new() { Type = "string", Description = "Optional filter (class, interface, struct, record, enum, trait, method, function, constructor, kernel, file)." },
+                                ["limit"] = new() { Type = "integer", Description = "Optional max results (default 25)." }
+                            },
+                            Required = ["query"]
+                        }
+                    },
+                    new McpToolDefinition
+                    {
+                        Name = "find_callers",
+                        Description = "Returns callers, type referrers, and inheritors of a symbol via reverse-edge BFS.",
+                        InputSchema = new McpInputSchema
+                        {
+                            Type = "object",
+                            Properties = new Dictionary<string, McpPropertySchema>
+                            {
+                                ["symbol"] = new() { Type = "string", Description = "Symbol name, qualified name, or nodeId." },
+                                ["maxDepth"] = new() { Type = "integer", Description = "Optional hop depth (default 2)." },
+                                ["limit"] = new() { Type = "integer", Description = "Optional max results (default 50)." }
+                            },
+                            Required = ["symbol"]
+                        }
+                    },
+                    new McpToolDefinition
+                    {
+                        Name = "find_impact",
+                        Description = "Computes blast radius (affected files and symbols) for a changed file or symbol.",
+                        InputSchema = new McpInputSchema
+                        {
+                            Type = "object",
+                            Properties = new Dictionary<string, McpPropertySchema>
+                            {
+                                ["target"] = new() { Type = "string", Description = "File path, symbol name, or nodeId." },
+                                ["maxDepth"] = new() { Type = "integer", Description = "Optional hop depth (default 3)." },
+                                ["limit"] = new() { Type = "integer", Description = "Optional max affected symbols (default 100)." }
+                            },
+                            Required = ["target"]
+                        }
+                    },
+                    new McpToolDefinition
+                    {
+                        Name = "get_file_outline",
+                        Description = "Returns imports, declared types, functions, and outgoing referenced files for an indexed source file.",
+                        InputSchema = new McpInputSchema
+                        {
+                            Type = "object",
+                            Properties = new Dictionary<string, McpPropertySchema>
+                            {
+                                ["filePath"] = new() { Type = "string", Description = "Relative path, filename, or file: nodeId of the indexed file." }
+                            },
+                            Required = ["filePath"]
+                        }
                     }
                 ]
             };
@@ -551,9 +646,206 @@ namespace Glacier.Graph.Mcp
                         $"Successfully loaded graph database from '{filePath}'. Verified Nodes: {nodeCount} | Edges: {edgeCount}");
                 }
 
+                case "index_codebase":
+                {
+                    string rawRoot = GetRequiredString(args, "rootPath");
+                    string rootDir = ResolveSafeDirectoryPath(rawRoot, _allowedCodeRoot);
+                    int maxFiles = GetOptionalInt(args, "maxFiles", 10_000, 1, 50_000);
+                    bool replaceExisting = args.ValueKind != JsonValueKind.Object
+                        || !args.TryGetProperty("replaceExisting", out JsonElement repElem)
+                        || repElem.ValueKind != JsonValueKind.False;
+                    string? rawSavePath = args.ValueKind == JsonValueKind.Object
+                        && args.TryGetProperty("savePath", out JsonElement saveElem)
+                        && saveElem.ValueKind == JsonValueKind.String
+                        ? saveElem.GetString()
+                        : null;
+                    string? savePath = string.IsNullOrWhiteSpace(rawSavePath) ? null : ResolveSafePath(rawSavePath);
+
+                    var options = new CodeGraphIndexOptions { MaxFiles = maxFiles };
+                    CodeGraphIndexStats stats;
+
+                    if (replaceExisting)
+                    {
+                        var (newStore, indexStats) = CodeGraphIndexer.IndexDirectory(rootDir, options);
+                        stats = indexStats;
+                        var newSearch = new GraphSearch(newStore);
+                        GraphStore? previousOwnedStore = null;
+
+                        if (savePath is not null)
+                        {
+                            newStore.SaveToDisk(savePath);
+                        }
+
+                        _stateLock.EnterWriteLock();
+                        try
+                        {
+                            if (_ownsCurrentStore && !ReferenceEquals(_store, newStore))
+                            {
+                                previousOwnedStore = _store;
+                            }
+                            _store = newStore;
+                            _search = newSearch;
+                            _ownsCurrentStore = true;
+                        }
+                        finally
+                        {
+                            _stateLock.ExitWriteLock();
+                        }
+
+                        previousOwnedStore?.Dispose();
+                    }
+                    else
+                    {
+                        _stateLock.EnterReadLock();
+                        try
+                        {
+                            stats = CodeGraphIndexer.IndexDirectory(rootDir, _store, options);
+                            if (savePath is not null)
+                            {
+                                _store.SaveToDisk(savePath);
+                            }
+                        }
+                        finally
+                        {
+                            _stateLock.ExitReadLock();
+                        }
+                    }
+
+                    return CreateToolResponse(CodeGraphJson.SerializeIndexStats(stats));
+                }
+
+                case "find_symbol":
+                {
+                    string query = GetRequiredString(args, "query");
+                    string? kind = args.ValueKind == JsonValueKind.Object
+                        && args.TryGetProperty("kind", out JsonElement kindElem)
+                        && kindElem.ValueKind == JsonValueKind.String
+                        ? kindElem.GetString()
+                        : null;
+                    int limit = GetOptionalInt(args, "limit", 25, 1, 500);
+
+                    List<CodeSymbolInfo> symbols;
+                    _stateLock.EnterReadLock();
+                    try
+                    {
+                        symbols = CodeGraphQuery.FindSymbols(_store, query, kind, limit);
+                    }
+                    finally
+                    {
+                        _stateLock.ExitReadLock();
+                    }
+
+                    return CreateToolResponse(CodeGraphJson.SerializeSymbols(symbols));
+                }
+
+                case "find_callers":
+                {
+                    string symbol = GetRequiredString(args, "symbol");
+                    int maxDepth = GetOptionalInt(args, "maxDepth", 2, 1, 10);
+                    int limit = GetOptionalInt(args, "limit", 50, 1, 500);
+
+                    List<CodeSymbolInfo> roots;
+                    List<CodeCallerHit> callers;
+                    _stateLock.EnterReadLock();
+                    try
+                    {
+                        (roots, callers) = CodeGraphQuery.FindCallers(_store, symbol, maxDepth, limit);
+                    }
+                    finally
+                    {
+                        _stateLock.ExitReadLock();
+                    }
+
+                    return CreateToolResponse(CodeGraphJson.SerializeCallers(roots, callers));
+                }
+
+                case "find_impact":
+                {
+                    string target = GetRequiredString(args, "target");
+                    int maxDepth = GetOptionalInt(args, "maxDepth", 3, 1, 10);
+                    int limit = GetOptionalInt(args, "limit", 100, 1, 1000);
+
+                    CodeImpactReport report;
+                    _stateLock.EnterReadLock();
+                    try
+                    {
+                        report = CodeGraphQuery.FindImpact(_store, target, maxDepth, limit);
+                    }
+                    finally
+                    {
+                        _stateLock.ExitReadLock();
+                    }
+
+                    return CreateToolResponse(CodeGraphJson.SerializeImpact(report));
+                }
+
+                case "get_file_outline":
+                {
+                    string filePath = GetRequiredString(args, "filePath");
+
+                    CodeFileOutline? outline;
+                    _stateLock.EnterReadLock();
+                    try
+                    {
+                        outline = CodeGraphQuery.GetFileOutline(_store, filePath);
+                    }
+                    finally
+                    {
+                        _stateLock.ExitReadLock();
+                    }
+
+                    return outline is not null
+                        ? CreateToolResponse(CodeGraphJson.SerializeOutline(outline))
+                        : CreateToolResponse($"File '{filePath}' not found in indexed code graph.", isError: true);
+                }
+
                 default:
                     throw new NotSupportedException($"Tool '{name}' is not supported.");
             }
+        }
+
+        private string ResolveSafeDirectoryPath(string requestedPath, string allowedRoot)
+        {
+            if (string.IsNullOrWhiteSpace(requestedPath) || requestedPath.IndexOf('\0') >= 0)
+            {
+                throw new ArgumentException("Invalid directory path.");
+            }
+
+            string normalized = requestedPath.Replace('\\', '/');
+            foreach (string segment in normalized.Split('/', StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (segment == "..")
+                {
+                    throw new UnauthorizedAccessException($"Path traversal segments ('..') are not allowed in directory path '{requestedPath}'.");
+                }
+            }
+
+            string trimmedRoot = allowedRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string combined = Path.IsPathRooted(requestedPath)
+                ? Path.GetFullPath(requestedPath)
+                : Path.GetFullPath(Path.Combine(allowedRoot, requestedPath));
+            string trimmedCombined = combined.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+            string basePrefix = trimmedRoot + Path.DirectorySeparatorChar;
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            bool inside = string.Equals(trimmedCombined, trimmedRoot, comparison)
+                || combined.StartsWith(basePrefix, comparison);
+            if (!inside)
+            {
+                throw new UnauthorizedAccessException($"Directory path '{requestedPath}' resolves outside allowed directory.");
+            }
+
+            ValidateNoEscapingReparsePoint(allowedRoot, basePrefix, combined, requestedPath, comparison);
+            return combined;
+        }
+
+        private static int GetOptionalInt(JsonElement args, string propertyName, int defaultValue, int min, int max)
+        {
+            if (args.ValueKind != JsonValueKind.Object || !args.TryGetProperty(propertyName, out JsonElement elem))
+                return defaultValue;
+            if (elem.ValueKind == JsonValueKind.Number && elem.TryGetInt32(out int v))
+                return Math.Clamp(v, min, max);
+            return defaultValue;
         }
 
         private string ResolveSafePath(string requestedPath)
