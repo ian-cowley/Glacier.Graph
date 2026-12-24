@@ -50,6 +50,7 @@ int len = csrSearch.FindShortestPathDijkstra(1, 2, path);
 - **Static CSR & OS Page Prefetch (`CsrGraphCompiler`, `CsrGraphStore`):** Compile sorted `GCSR` v3 images and open them via zero-copy `MemoryMappedFile` spans (with `PrefetchVirtualMemory` / `madvise(MADV_WILLNEED)` lookahead) or a bounded 4 KB software LRU page cache.
 - **Zero-Allocation Traversals (`GraphSearch`, `CsrGraphSearch`):** Run unweighted BFS, DFS, weighted Dijkstra, k-hop neighborhoods, and triplet queries (`FindNeighborhoodTriplets`) over `TraversalScratchWorkspace` buffers.
 - **SIMD Neighbor Kernels (`CsrKernels`) & MCP Host (`Glacier.Graph.Host`):** Vectorize `ContainsNeighbor`, `CountCommonNeighbors`, `IntersectCommonNeighbors`, and `PersonalizedPageRank`, or run `GraphMcpServer` confined inside `GLACIER_GRAPH_DATA_DIR`.
+- **Local Multi-Language CodeGraph (`Glacier.Graph.CodeGraph`):** Index C#, Python, TypeScript/JavaScript, Rust, and C/C++/CUDA/HIP repositories into `GraphStore` with zero cloud calls for ranked symbol search, caller lookup, impact blast-radius analysis, and file outlines over MCP (`GLACIER_GRAPH_CODE_DIR`).
 
 ## Benchmarks
 

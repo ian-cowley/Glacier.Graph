@@ -2,6 +2,11 @@
 
 All notable changes to `Glacier.Graph` are documented here.
 
+## Unreleased
+
+- Added local multi-language `CodeGraph` subsystem (`Glacier.Graph.CodeGraph`): `CodeLanguageScanner` (C#, Python, TS/JS, Rust, C/C++/CUDA/HIP with comment/string masking), `CodeGraphIndexer` (two-pass cross-file imports, inheritance, call, and type-reference graph builder with symlink containment), and `CodeGraphQuery` (`FindSymbols`, `FindCallers`, `FindImpact`, `GetFileOutline`).
+- Added 5 zero-reflection MCP tools to `GraphMcpServer`: `index_codebase`, `find_symbol`, `find_callers`, `find_impact`, and `get_file_outline`, confined via `GLACIER_GRAPH_CODE_DIR` (falling back to `GLACIER_GRAPH_DATA_DIR`).
+
 ## v1.3.0
 
 - Added cross-platform `OsPagePrefetch` (`PrefetchVirtualMemory` on Windows, `madvise(MADV_WILLNEED)` on Linux, safe no-op elsewhere) for memory-mapped CSR graph files.

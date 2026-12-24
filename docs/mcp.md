@@ -39,6 +39,7 @@ Pass the optional startup `.bin` graph database path as `args[0]` (defaults to `
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `GLACIER_GRAPH_DATA_DIR` | Parent dir of `args[0]`, or `<AppContext.BaseDirectory>/graph_data` | Base directory enforced by `ResolveSafePath` for `save_graph` and `load_graph`. Rejects `..` traversal segments, NUL bytes, and paths escaping the directory. |
+| `GLACIER_GRAPH_CODE_DIR` | Falls back to `GLACIER_GRAPH_DATA_DIR` | Base directory enforced by `ResolveSafeDirectoryPath` for `index_codebase`. Rejects `..` traversal segments and escaping symlinks. |
 | `GLACIER_GRAPH_MCP_DEBUG` | Unset (`false`) | Set to `1` or `true` to write timestamped JSON-RPC diagnostic logs to `stderr`. Disabled by default; never writes files under `BaseDirectory`. |
 
 ## 4. Exposed Tools
@@ -54,3 +55,8 @@ All seven tools are registered via source-generated DTOs (`GraphMcpJsonContext`)
 | `find_neighborhood` | `sourceId` (`string`), `maxHops` (`integer`) | — | Lists all reachable nodes within `maxHops`. |
 | `save_graph` | — | `filePath` (`string`, default `graph_database.bin`) | Atomically persists `GraphStore` arrays inside `GLACIER_GRAPH_DATA_DIR`. |
 | `load_graph` | — | `filePath` (`string`, default `graph_database.bin`) | Validates, loads, and atomically swaps in a saved `.bin` store under write lock. |
+| `index_codebase` | `rootPath` (`string`) | `maxFiles`, `replaceExisting`, `savePath` | Indexes C#, Python, TS/JS, Rust, and C/C++/CUDA/HIP source files into the graph store inside `GLACIER_GRAPH_CODE_DIR`. |
+| `find_symbol` | `query` (`string`) | `kind` (`string`), `limit` (`integer`) | Returns ranked symbol matches (exact name, qualified name, prefix, substring, or path). |
+| `find_callers` | `symbol` (`string`) | `maxDepth` (`integer`), `limit` (`integer`) | BFS over `CALLED_BY`, `REFERENCED_BY`, and `INHERITED_BY` edges. |
+| `find_impact` | `target` (`string`) | `maxDepth` (`integer`), `limit` (`integer`) | Computes affected files and symbols for a modified file path or symbol. |
+| `get_file_outline` | `filePath` (`string`) | — | Lists imports, declared types, functions, and outgoing referenced files. |
