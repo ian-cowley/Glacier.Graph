@@ -13,8 +13,8 @@
 
     <!-- NuGet Package Metadata -->
     <PackageId>Glacier.Graph</PackageId>
-    <Version>1.3.0</Version>
-    <PackageReleaseNotes>v1.3.0: Added cross-platform OsPagePrefetch (PrefetchVirtualMemory on Windows / madvise MADV_WILLNEED on Linux) and coarse section prefetching in CsrGraphStore (PrefetchTopology, PrefetchWeights, PrefetchAll, prefetchOnOpen), delivering 2.59x-5.88x faster cold 3-hop traversal and 1.86x-1.95x faster cold Dijkstra.</PackageReleaseNotes>
+    <Version>1.4.0</Version>
+    <PackageReleaseNotes>v1.4.0: Pillar 23 CodeGraph v2 — incremental delta indexing (direct .git/HEAD resolution + parallel FileSystemEnumerable stat scan, 52 PolarsPlus repos in 111 ms, 0 git.exe spawns), cross-repo .csproj manifest scanner (depends_on_repo / references_assembly), opt-in isolated Roslyn C# semantic disambiguation sidecar (glacier-codegraph-roslyn), and compact MCP schemas/projections.</PackageReleaseNotes>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>Zero-allocation Forward Star and memory-mapped Compressed Sparse Row (CSR) graph database, SIMD AVX-512 traversal engine, weighted Dijkstra pathfinding, and Native AOT MCP server for .NET 10.</Description>

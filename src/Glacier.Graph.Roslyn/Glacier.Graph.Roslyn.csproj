@@ -9,7 +9,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <Version>1.3.0</Version>
+    <Version>1.4.0</Version>
     <Description>Opt-in managed Roslyn semantic disambiguation sidecar for Glacier.Graph CodeGraph v2. Kept isolated from the Native AOT Glacier.Graph.Host binary.</Description>
   </PropertyGroup>
 
