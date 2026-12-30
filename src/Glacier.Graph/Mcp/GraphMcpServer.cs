@@ -279,14 +279,14 @@ namespace Glacier.Graph.Mcp
                     new McpToolDefinition
                     {
                         Name = "add_node",
-                        Description = "Registers a new node in the graph, or updates its metadata if it already exists.",
+                        Description = "Upsert node.",
                         InputSchema = new McpInputSchema
                         {
                             Type = "object",
                             Properties = new Dictionary<string, McpPropertySchema>
                             {
-                                ["id"] = new() { Type = "string", Description = "The unique identifier of the node." },
-                                ["metadata"] = new() { Type = "string", Description = "Optional JSON or text metadata associated with the node." }
+                                ["id"] = new() { Type = "string", Description = "Node ID" },
+                                ["metadata"] = new() { Type = "string", Description = "Optional metadata" }
                             },
                             Required = ["id"]
                         }
@@ -294,16 +294,16 @@ namespace Glacier.Graph.Mcp
                     new McpToolDefinition
                     {
                         Name = "add_edge",
-                        Description = "Creates a directed relationship between two nodes with an optional non-negative weight. Automatically creates the nodes if they don't exist.",
+                        Description = "Add directed weighted edge.",
                         InputSchema = new McpInputSchema
                         {
                             Type = "object",
                             Properties = new Dictionary<string, McpPropertySchema>
                             {
-                                ["source"] = new() { Type = "string", Description = "The starting node identifier." },
-                                ["target"] = new() { Type = "string", Description = "The ending node identifier." },
-                                ["relation"] = new() { Type = "string", Description = "The type of relation (e.g., KNOWS, FOLLOWS, REPORTS_TO)." },
-                                ["weight"] = new() { Type = "number", Description = "Optional non-negative edge weight (defaults to 1.0)." }
+                                ["source"] = new() { Type = "string" },
+                                ["target"] = new() { Type = "string" },
+                                ["relation"] = new() { Type = "string" },
+                                ["weight"] = new() { Type = "number", Description = "Default 1.0" }
                             },
                             Required = ["source", "target", "relation"]
                         }
@@ -311,15 +311,15 @@ namespace Glacier.Graph.Mcp
                     new McpToolDefinition
                     {
                         Name = "find_shortest_path",
-                        Description = "Finds the shortest path between two nodes using Breadth-First Search (BFS) or weighted Dijkstra when 'weighted' is true.",
+                        Description = "BFS or weighted Dijkstra path.",
                         InputSchema = new McpInputSchema
                         {
                             Type = "object",
                             Properties = new Dictionary<string, McpPropertySchema>
                             {
-                                ["startId"] = new() { Type = "string", Description = "The starting node identifier." },
-                                ["targetId"] = new() { Type = "string", Description = "The target node identifier." },
-                                ["weighted"] = new() { Type = "boolean", Description = "Optional flag to run weighted Dijkstra instead of unweighted BFS." }
+                                ["startId"] = new() { Type = "string" },
+                                ["targetId"] = new() { Type = "string" },
+                                ["weighted"] = new() { Type = "boolean" }
                             },
                             Required = ["startId", "targetId"]
                         }
@@ -327,14 +327,14 @@ namespace Glacier.Graph.Mcp
                     new McpToolDefinition
                     {
                         Name = "find_neighborhood",
-                        Description = "Finds all connected neighbor nodes within a specific hop distance from a source node.",
+                        Description = "Nodes within maxHops.",
                         InputSchema = new McpInputSchema
                         {
                             Type = "object",
                             Properties = new Dictionary<string, McpPropertySchema>
                             {
-                                ["sourceId"] = new() { Type = "string", Description = "The source node identifier." },
-                                ["maxHops"] = new() { Type = "integer", Description = "The maximum hop distance (depth) of neighbors to retrieve." }
+                                ["sourceId"] = new() { Type = "string" },
+                                ["maxHops"] = new() { Type = "integer" }
                             },
                             Required = ["sourceId", "maxHops"]
                         }
@@ -342,33 +342,33 @@ namespace Glacier.Graph.Mcp
                     new McpToolDefinition
                     {
                         Name = "save_graph",
-                        Description = "Persists the current raw graph memory arrays to a disk file.",
+                        Description = "Save graph to disk.",
                         InputSchema = new McpInputSchema
                         {
                             Type = "object",
                             Properties = new Dictionary<string, McpPropertySchema>
                             {
-                                ["filePath"] = new() { Type = "string", Description = "The file path to save to (defaults to graph_database.bin)." }
+                                ["filePath"] = new() { Type = "string" }
                             }
                         }
                     },
                     new McpToolDefinition
                     {
                         Name = "load_graph",
-                        Description = "Loads a persisted graph database file from disk into memory.",
+                        Description = "Load graph from disk.",
                         InputSchema = new McpInputSchema
                         {
                             Type = "object",
                             Properties = new Dictionary<string, McpPropertySchema>
                             {
-                                ["filePath"] = new() { Type = "string", Description = "The file path to load from (defaults to graph_database.bin)." }
+                                ["filePath"] = new() { Type = "string" }
                             }
                         }
                     },
                     new McpToolDefinition
                     {
                         Name = "ping",
-                        Description = "A simple ping tool to verify the graph server is responding.",
+                        Description = "Health check.",
                         InputSchema = new McpInputSchema
                         {
                             Type = "object",
@@ -378,16 +378,19 @@ namespace Glacier.Graph.Mcp
                     new McpToolDefinition
                     {
                         Name = "index_codebase",
-                        Description = "Indexes a local multi-language codebase (C#, Python, TS/JS, Rust, C/C++/CUDA/HIP) into the graph store for fast symbol, caller, and impact queries.",
+                        Description = "Index local codebase (supports incremental delta + .csproj manifest + Roslyn overlay).",
                         InputSchema = new McpInputSchema
                         {
                             Type = "object",
                             Properties = new Dictionary<string, McpPropertySchema>
                             {
-                                ["rootPath"] = new() { Type = "string", Description = "Directory path inside GLACIER_GRAPH_CODE_DIR (or GLACIER_GRAPH_DATA_DIR) to index." },
-                                ["maxFiles"] = new() { Type = "integer", Description = "Optional maximum number of source files to scan (default 10000)." },
-                                ["replaceExisting"] = new() { Type = "boolean", Description = "When true (default), atomically replaces the current graph with the freshly indexed code graph." },
-                                ["savePath"] = new() { Type = "string", Description = "Optional file path inside GLACIER_GRAPH_DATA_DIR to persist the indexed graph." }
+                                ["rootPath"] = new() { Type = "string" },
+                                ["maxFiles"] = new() { Type = "integer", Description = "Default 10000" },
+                                ["incremental"] = new() { Type = "boolean", Description = "SHA-256/git delta update" },
+                                ["includeWorkspaceManifest"] = new() { Type = "boolean", Description = "Scan .csproj deps (default true)" },
+                                ["semanticOverlayPath"] = new() { Type = "string", Description = "Optional Roslyn JSON overlay" },
+                                ["replaceExisting"] = new() { Type = "boolean", Description = "Default true (false when incremental)" },
+                                ["savePath"] = new() { Type = "string" }
                             },
                             Required = ["rootPath"]
                         }
@@ -395,15 +398,16 @@ namespace Glacier.Graph.Mcp
                     new McpToolDefinition
                     {
                         Name = "find_symbol",
-                        Description = "Searches indexed code symbols by name, qualified name, or file path.",
+                        Description = "Search code symbols, repos, or assemblies.",
                         InputSchema = new McpInputSchema
                         {
                             Type = "object",
                             Properties = new Dictionary<string, McpPropertySchema>
                             {
-                                ["query"] = new() { Type = "string", Description = "Symbol name, qualified name, or partial file path." },
-                                ["kind"] = new() { Type = "string", Description = "Optional filter (class, interface, struct, record, enum, trait, method, function, constructor, kernel, file)." },
-                                ["limit"] = new() { Type = "integer", Description = "Optional max results (default 25)." }
+                                ["query"] = new() { Type = "string" },
+                                ["kind"] = new() { Type = "string" },
+                                ["limit"] = new() { Type = "integer", Description = "Default 15" },
+                                ["verbose"] = new() { Type = "boolean" }
                             },
                             Required = ["query"]
                         }
@@ -411,15 +415,16 @@ namespace Glacier.Graph.Mcp
                     new McpToolDefinition
                     {
                         Name = "find_callers",
-                        Description = "Returns callers, type referrers, and inheritors of a symbol via reverse-edge BFS.",
+                        Description = "Reverse callers/referrers/inheritors with confidence (semantic|heuristic).",
                         InputSchema = new McpInputSchema
                         {
                             Type = "object",
                             Properties = new Dictionary<string, McpPropertySchema>
                             {
-                                ["symbol"] = new() { Type = "string", Description = "Symbol name, qualified name, or nodeId." },
-                                ["maxDepth"] = new() { Type = "integer", Description = "Optional hop depth (default 2)." },
-                                ["limit"] = new() { Type = "integer", Description = "Optional max results (default 50)." }
+                                ["symbol"] = new() { Type = "string" },
+                                ["maxDepth"] = new() { Type = "integer", Description = "Default 2" },
+                                ["limit"] = new() { Type = "integer", Description = "Default 20" },
+                                ["verbose"] = new() { Type = "boolean" }
                             },
                             Required = ["symbol"]
                         }
@@ -427,15 +432,16 @@ namespace Glacier.Graph.Mcp
                     new McpToolDefinition
                     {
                         Name = "find_impact",
-                        Description = "Computes blast radius (affected files and symbols) for a changed file or symbol.",
+                        Description = "Reverse blast radius across files, symbols, assemblies, and repos.",
                         InputSchema = new McpInputSchema
                         {
                             Type = "object",
                             Properties = new Dictionary<string, McpPropertySchema>
                             {
-                                ["target"] = new() { Type = "string", Description = "File path, symbol name, or nodeId." },
-                                ["maxDepth"] = new() { Type = "integer", Description = "Optional hop depth (default 3)." },
-                                ["limit"] = new() { Type = "integer", Description = "Optional max affected symbols (default 100)." }
+                                ["target"] = new() { Type = "string" },
+                                ["maxDepth"] = new() { Type = "integer", Description = "Default 3" },
+                                ["limit"] = new() { Type = "integer", Description = "Default 30" },
+                                ["verbose"] = new() { Type = "boolean" }
                             },
                             Required = ["target"]
                         }
@@ -443,13 +449,13 @@ namespace Glacier.Graph.Mcp
                     new McpToolDefinition
                     {
                         Name = "get_file_outline",
-                        Description = "Returns imports, declared types, functions, and outgoing referenced files for an indexed source file.",
+                        Description = "Imports, types, functions, and outgoing files.",
                         InputSchema = new McpInputSchema
                         {
                             Type = "object",
                             Properties = new Dictionary<string, McpPropertySchema>
                             {
-                                ["filePath"] = new() { Type = "string", Description = "Relative path, filename, or file: nodeId of the indexed file." }
+                                ["filePath"] = new() { Type = "string" }
                             },
                             Required = ["filePath"]
                         }
@@ -651,20 +657,32 @@ namespace Glacier.Graph.Mcp
                     string rawRoot = GetRequiredString(args, "rootPath");
                     string rootDir = ResolveSafeDirectoryPath(rawRoot, _allowedCodeRoot);
                     int maxFiles = GetOptionalInt(args, "maxFiles", 10_000, 1, 50_000);
-                    bool replaceExisting = args.ValueKind != JsonValueKind.Object
-                        || !args.TryGetProperty("replaceExisting", out JsonElement repElem)
-                        || repElem.ValueKind != JsonValueKind.False;
+                    bool incremental = GetOptionalBool(args, "incremental", false);
+                    bool includeManifest = GetOptionalBool(args, "includeWorkspaceManifest", true);
+                    bool replaceExisting = GetOptionalBool(args, "replaceExisting", !incremental);
                     string? rawSavePath = args.ValueKind == JsonValueKind.Object
                         && args.TryGetProperty("savePath", out JsonElement saveElem)
                         && saveElem.ValueKind == JsonValueKind.String
                         ? saveElem.GetString()
                         : null;
                     string? savePath = string.IsNullOrWhiteSpace(rawSavePath) ? null : ResolveSafePath(rawSavePath);
+                    string? rawOverlayPath = args.ValueKind == JsonValueKind.Object
+                        && args.TryGetProperty("semanticOverlayPath", out JsonElement ovElem)
+                        && ovElem.ValueKind == JsonValueKind.String
+                        ? ovElem.GetString()
+                        : null;
+                    string? overlayPath = string.IsNullOrWhiteSpace(rawOverlayPath) ? null : ResolveSafePath(rawOverlayPath);
 
-                    var options = new CodeGraphIndexOptions { MaxFiles = maxFiles };
+                    var options = new CodeGraphIndexOptions
+                    {
+                        MaxFiles = maxFiles,
+                        Incremental = incremental,
+                        IncludeWorkspaceManifest = includeManifest,
+                        SemanticOverlayPath = overlayPath,
+                    };
                     CodeGraphIndexStats stats;
 
-                    if (replaceExisting)
+                    if (replaceExisting && !incremental)
                     {
                         var (newStore, indexStats) = CodeGraphIndexer.IndexDirectory(rootDir, options);
                         stats = indexStats;
@@ -696,7 +714,7 @@ namespace Glacier.Graph.Mcp
                     }
                     else
                     {
-                        _stateLock.EnterReadLock();
+                        _stateLock.EnterWriteLock();
                         try
                         {
                             stats = CodeGraphIndexer.IndexDirectory(rootDir, _store, options);
@@ -707,7 +725,7 @@ namespace Glacier.Graph.Mcp
                         }
                         finally
                         {
-                            _stateLock.ExitReadLock();
+                            _stateLock.ExitWriteLock();
                         }
                     }
 
@@ -722,61 +740,75 @@ namespace Glacier.Graph.Mcp
                         && kindElem.ValueKind == JsonValueKind.String
                         ? kindElem.GetString()
                         : null;
-                    int limit = GetOptionalInt(args, "limit", 25, 1, 500);
+                    int limit = GetOptionalInt(args, "limit", 15, 1, 200);
+                    bool verbose = GetOptionalBool(args, "verbose", false);
 
                     List<CodeSymbolInfo> symbols;
                     _stateLock.EnterReadLock();
                     try
                     {
-                        symbols = CodeGraphQuery.FindSymbols(_store, query, kind, limit);
+                        symbols = CodeGraphQuery.FindSymbols(_store, query, kind, limit + 1);
                     }
                     finally
                     {
                         _stateLock.ExitReadLock();
                     }
 
-                    return CreateToolResponse(CodeGraphJson.SerializeSymbols(symbols));
+                    bool truncated = symbols.Count > limit;
+                    if (truncated) symbols.RemoveRange(limit, symbols.Count - limit);
+                    return CreateToolResponse(CodeGraphJson.SerializeSymbols(symbols, compact: !verbose, truncated: truncated));
                 }
 
                 case "find_callers":
                 {
                     string symbol = GetRequiredString(args, "symbol");
                     int maxDepth = GetOptionalInt(args, "maxDepth", 2, 1, 10);
-                    int limit = GetOptionalInt(args, "limit", 50, 1, 500);
+                    int limit = GetOptionalInt(args, "limit", 20, 1, 200);
+                    bool verbose = GetOptionalBool(args, "verbose", false);
 
                     List<CodeSymbolInfo> roots;
                     List<CodeCallerHit> callers;
                     _stateLock.EnterReadLock();
                     try
                     {
-                        (roots, callers) = CodeGraphQuery.FindCallers(_store, symbol, maxDepth, limit);
+                        (roots, callers) = CodeGraphQuery.FindCallers(_store, symbol, maxDepth, limit + 1);
                     }
                     finally
                     {
                         _stateLock.ExitReadLock();
                     }
 
-                    return CreateToolResponse(CodeGraphJson.SerializeCallers(roots, callers));
+                    bool truncated = callers.Count > limit;
+                    if (truncated) callers.RemoveRange(limit, callers.Count - limit);
+                    return CreateToolResponse(CodeGraphJson.SerializeCallers(roots, callers, compact: !verbose, truncated: truncated));
                 }
 
                 case "find_impact":
                 {
                     string target = GetRequiredString(args, "target");
                     int maxDepth = GetOptionalInt(args, "maxDepth", 3, 1, 10);
-                    int limit = GetOptionalInt(args, "limit", 100, 1, 1000);
+                    int limit = GetOptionalInt(args, "limit", 30, 1, 500);
+                    bool verbose = GetOptionalBool(args, "verbose", false);
 
                     CodeImpactReport report;
                     _stateLock.EnterReadLock();
                     try
                     {
-                        report = CodeGraphQuery.FindImpact(_store, target, maxDepth, limit);
+                        report = CodeGraphQuery.FindImpact(_store, target, maxDepth, limit + 1);
                     }
                     finally
                     {
                         _stateLock.ExitReadLock();
                     }
 
-                    return CreateToolResponse(CodeGraphJson.SerializeImpact(report));
+                    bool truncated = report.AffectedSymbols.Count > limit;
+                    if (truncated)
+                    {
+                        var trimmed = new List<CodeCallerHit>(limit);
+                        for (int i = 0; i < limit; i++) trimmed.Add(report.AffectedSymbols[i]);
+                        report = new CodeImpactReport(report.RootSymbols, trimmed, report.AffectedFiles);
+                    }
+                    return CreateToolResponse(CodeGraphJson.SerializeImpact(report, compact: !verbose, truncated: truncated));
                 }
 
                 case "get_file_outline":
@@ -846,6 +878,18 @@ namespace Glacier.Graph.Mcp
             if (elem.ValueKind == JsonValueKind.Number && elem.TryGetInt32(out int v))
                 return Math.Clamp(v, min, max);
             return defaultValue;
+        }
+
+        private static bool GetOptionalBool(JsonElement args, string propertyName, bool defaultValue)
+        {
+            if (args.ValueKind != JsonValueKind.Object || !args.TryGetProperty(propertyName, out JsonElement elem))
+                return defaultValue;
+            return elem.ValueKind switch
+            {
+                JsonValueKind.True => true,
+                JsonValueKind.False => false,
+                _ => defaultValue,
+            };
         }
 
         private string ResolveSafePath(string requestedPath)
