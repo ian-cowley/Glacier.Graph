@@ -26,6 +26,8 @@ namespace Glacier.Graph.CodeGraph
             CodeGraphRelation.InheritedBy,
             CodeGraphRelation.ImportedBy,
             CodeGraphRelation.DefinedIn,
+            CodeGraphRelation.DependedOnByRepo,
+            CodeGraphRelation.ReferencedByAssembly,
         };
 
         /// <summary>
@@ -267,6 +269,21 @@ namespace Glacier.Graph.CodeGraph
                 {
                     roots.Add(exactSym);
                 }
+                else if (store.TryGetInternalIdUnsafe($"repo:{trimmed}", out int repoId) &&
+                    CodeGraphJson.TryParseSymbolMetadata($"repo:{trimmed}", store._nodeMetadata[repoId], out CodeSymbolInfo repoSym))
+                {
+                    roots.Add(repoSym);
+                    if (store.TryGetInternalIdUnsafe($"asm:{trimmed}", out int asmTooId) &&
+                        CodeGraphJson.TryParseSymbolMetadata($"asm:{trimmed}", store._nodeMetadata[asmTooId], out CodeSymbolInfo asmTooSym))
+                    {
+                        roots.Add(asmTooSym);
+                    }
+                }
+                else if (store.TryGetInternalIdUnsafe($"asm:{trimmed}", out int asmId) &&
+                    CodeGraphJson.TryParseSymbolMetadata($"asm:{trimmed}", store._nodeMetadata[asmId], out CodeSymbolInfo asmSym))
+                {
+                    roots.Add(asmSym);
+                }
                 else if (includeFileDefines)
                 {
                     string normPath = NormalizePathQuery(trimmed);
@@ -342,6 +359,7 @@ namespace Glacier.Graph.CodeGraph
                     {
                         int targetId = edges.CurrentTargetNodeId;
                         int relId = edges.CurrentRelationId;
+                        float edgeWeight = edges.CurrentWeight;
                         edges.Advance();
 
                         string rel = store.GetRelationTypeUnsafe(relId);
@@ -360,7 +378,8 @@ namespace Glacier.Graph.CodeGraph
 
                         if (sym.Kind == "namespace") continue;
 
-                        results.Add(new CodeCallerHit(sym, rel, depth + 1));
+                        string confidence = CodeGraphConfidence.FromWeight(edgeWeight);
+                        results.Add(new CodeCallerHit(sym, rel, depth + 1, confidence));
                         queue.Enqueue((targetId, depth + 1));
                     }
                 }

@@ -498,6 +498,367 @@ namespace Glacier.Graph.Storage
         }
 
         /// <summary>
+        /// Attempts to retrieve the weight of the first directed edge matching the specified source, target, and relation.
+        /// </summary>
+        public bool TryGetEdgeWeight(string sourceId, string targetId, string relationType, out float weight)
+        {
+            ArgumentNullException.ThrowIfNull(sourceId);
+            ArgumentNullException.ThrowIfNull(targetId);
+            ArgumentNullException.ThrowIfNull(relationType);
+
+            weight = 0f;
+            EnterReadLock();
+            try
+            {
+                if (!_externalToInternalId.TryGetValue(sourceId, out int src) ||
+                    !_externalToInternalId.TryGetValue(targetId, out int dst) ||
+                    !_relationTypes.TryGetValue(relationType, out int relId))
+                {
+                    return false;
+                }
+
+                int e = _head[src];
+                while (e != 0)
+                {
+                    if (_to[e] == dst && _relation[e] == relId)
+                    {
+                        weight = _weights[e];
+                        return true;
+                    }
+                    e = _next[e];
+                }
+                return false;
+            }
+            finally
+            {
+                ExitReadLock();
+            }
+        }
+
+        /// <summary>
+        /// Removes the specified nodes and unlinks all outgoing and incoming edges referencing them.
+        /// Compacts internal Forward Star arrays when <paramref name="compactIfSparse"/> is true and
+        /// dead node/edge slots exceed a sparsity threshold.
+        /// </summary>
+        public int RemoveNodes(IEnumerable<string> externalIds, bool compactIfSparse = true)
+        {
+            ArgumentNullException.ThrowIfNull(externalIds);
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            _rwLock.EnterWriteLock();
+            try
+            {
+                int removed = RemoveNodesUnsafe(externalIds, out _);
+                if (compactIfSparse && removed > 0 && ShouldCompactUnsafe())
+                {
+                    CompactUnsafe();
+                }
+                return removed;
+            }
+            finally
+            {
+                _rwLock.ExitWriteLock();
+            }
+        }
+
+        /// <summary>
+        /// Removes all outgoing edges from <paramref name="sourceId"/>, optionally filtered by <paramref name="relationFilter"/>.
+        /// </summary>
+        public int ClearOutwardEdges(string sourceId, string? relationFilter = null)
+        {
+            ArgumentNullException.ThrowIfNull(sourceId);
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            _rwLock.EnterWriteLock();
+            try
+            {
+                if (!_externalToInternalId.TryGetValue(sourceId, out int src))
+                    return 0;
+
+                int filterRelId = -1;
+                if (relationFilter is not null && !_relationTypes.TryGetValue(relationFilter, out filterRelId))
+                    return 0;
+
+                int removed = 0;
+                int prev = 0;
+                int curr = _head[src];
+                while (curr != 0)
+                {
+                    int next = _next[curr];
+                    if (filterRelId == -1 || _relation[curr] == filterRelId)
+                    {
+                        if (prev == 0) _head[src] = next;
+                        else _next[prev] = next;
+                        _next[curr] = 0;
+                        removed++;
+                    }
+                    else
+                    {
+                        prev = curr;
+                    }
+                    curr = next;
+                }
+                return removed;
+            }
+            finally
+            {
+                _rwLock.ExitWriteLock();
+            }
+        }
+
+        /// <summary>
+        /// Unlinks matching outgoing edges from <paramref name="sourceInternalId"/> when <paramref name="predicate"/> returns true
+        /// for (targetExternalId, relationName, weight).
+        /// </summary>
+        internal int RemoveOutwardEdgesWhereUnsafe(int sourceInternalId, Func<string, string, float, bool> predicate)
+        {
+            if (sourceInternalId <= 0 || sourceInternalId > _nodeCount) return 0;
+
+            int removed = 0;
+            int prev = 0;
+            int curr = _head[sourceInternalId];
+            while (curr != 0)
+            {
+                int next = _next[curr];
+                string targetExt = GetExternalIdUnsafe(_to[curr]);
+                string rel = GetRelationTypeUnsafe(_relation[curr]);
+                if (predicate(targetExt, rel, _weights[curr]))
+                {
+                    if (prev == 0) _head[sourceInternalId] = next;
+                    else _next[prev] = next;
+                    _next[curr] = 0;
+                    removed++;
+                }
+                else
+                {
+                    prev = curr;
+                }
+                curr = next;
+            }
+            return removed;
+        }
+
+        /// <summary>
+        /// Rebuilds the internal Forward Star arrays without gaps from removed nodes or unlinked edges.
+        /// </summary>
+        public void Compact()
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            _rwLock.EnterWriteLock();
+            try
+            {
+                CompactUnsafe();
+            }
+            finally
+            {
+                _rwLock.ExitWriteLock();
+            }
+        }
+
+        internal void EnterWriteLock()
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _rwLock.EnterWriteLock();
+        }
+
+        internal void ExitWriteLock()
+        {
+            _rwLock.ExitWriteLock();
+        }
+
+        internal void AddNodeOrUpdateUnsafe(string externalId, string metadata)
+        {
+            int id = AddNodeUnsafe(externalId, metadata);
+            _nodeMetadata[id] = metadata;
+        }
+
+        internal void AddOrUpgradeEdgeUnsafe(string sourceId, string targetId, string relationType, float weight)
+        {
+            int source = AddNodeUnsafe(sourceId, string.Empty);
+            int target = AddNodeUnsafe(targetId, string.Empty);
+
+            if (!_relationTypes.TryGetValue(relationType, out int relId))
+            {
+                relId = _relationTypes.Count + 1;
+                _relationTypes[relationType] = relId;
+                _relationTypeNames[relId] = relationType;
+            }
+
+            int e = _head[source];
+            while (e != 0)
+            {
+                if (_to[e] == target && _relation[e] == relId)
+                {
+                    if (weight < _weights[e])
+                    {
+                        _weights[e] = weight;
+                    }
+                    return;
+                }
+                e = _next[e];
+            }
+
+            int edgeIndex = ++_edgeCount;
+            if (edgeIndex >= _to.Length)
+            {
+                int oldLength = _weights.Length;
+                int newSize = Math.Max(edgeIndex + 1, _to.Length * 2);
+                Array.Resize(ref _to, newSize);
+                Array.Resize(ref _relation, newSize);
+                Array.Resize(ref _next, newSize);
+                Array.Resize(ref _weights, newSize);
+                Array.Fill(_weights, 1.0f, oldLength, newSize - oldLength);
+            }
+
+            _to[edgeIndex] = target;
+            _relation[edgeIndex] = relId;
+            _weights[edgeIndex] = weight;
+            _next[edgeIndex] = _head[source];
+            _head[source] = edgeIndex;
+        }
+
+        internal int RemoveNodesUnsafe(IEnumerable<string> externalIds, out HashSet<int> removedInternalIds)
+        {
+            removedInternalIds = [];
+            foreach (string extId in externalIds)
+            {
+                if (_externalToInternalId.Remove(extId, out int internalId))
+                {
+                    _internalToExternalId.Remove(internalId);
+                    _head[internalId] = 0;
+                    _nodeMetadata[internalId] = string.Empty;
+                    removedInternalIds.Add(internalId);
+                }
+            }
+
+            if (removedInternalIds.Count == 0)
+                return 0;
+
+            foreach (int u in _internalToExternalId.Keys)
+            {
+                int prev = 0;
+                int curr = _head[u];
+                while (curr != 0)
+                {
+                    int next = _next[curr];
+                    if (removedInternalIds.Contains(_to[curr]))
+                    {
+                        if (prev == 0) _head[u] = next;
+                        else _next[prev] = next;
+                        _next[curr] = 0;
+                    }
+                    else
+                    {
+                        prev = curr;
+                    }
+                    curr = next;
+                }
+            }
+
+            return removedInternalIds.Count;
+        }
+
+        internal bool ShouldCompactUnsafe()
+        {
+            int liveNodes = _externalToInternalId.Count;
+            if (_nodeCount > 64 && liveNodes * 4 < _nodeCount * 3)
+                return true;
+
+            int liveEdges = 0;
+            foreach (int u in _internalToExternalId.Keys)
+            {
+                int e = _head[u];
+                while (e != 0)
+                {
+                    liveEdges++;
+                    e = _next[e];
+                }
+            }
+            return _edgeCount > 256 && liveEdges * 4 < _edgeCount * 3;
+        }
+
+        internal void CompactUnsafe()
+        {
+            int liveNodeCount = _externalToInternalId.Count;
+            var idMap = new Dictionary<int, int>(liveNodeCount);
+            var newExtToInt = new Dictionary<string, int>(liveNodeCount);
+            var newIntToExt = new Dictionary<int, string>(liveNodeCount);
+            int newNodeLen = Math.Max(2, liveNodeCount + 1);
+            var newMeta = new string[newNodeLen];
+            var newHead = new int[newNodeLen];
+
+            int nextNodeId = 0;
+            foreach (var kv in _externalToInternalId)
+            {
+                int oldId = kv.Value;
+                int newId = ++nextNodeId;
+                idMap[oldId] = newId;
+                newExtToInt[kv.Key] = newId;
+                newIntToExt[newId] = kv.Key;
+                newMeta[newId] = _nodeMetadata[oldId] ?? string.Empty;
+            }
+
+            int liveEdgeCount = 0;
+            foreach (int oldId in idMap.Keys)
+            {
+                int e = _head[oldId];
+                while (e != 0)
+                {
+                    if (idMap.ContainsKey(_to[e]))
+                        liveEdgeCount++;
+                    e = _next[e];
+                }
+            }
+
+            int newEdgeLen = Math.Max(2, liveEdgeCount + 1);
+            var newTo = new int[newEdgeLen];
+            var newRel = new int[newEdgeLen];
+            var newNext = new int[newEdgeLen];
+            var newWeights = new float[newEdgeLen];
+            Array.Fill(newWeights, 1.0f);
+
+            int nextEdgeId = 0;
+            foreach (var kv in idMap)
+            {
+                int oldSrc = kv.Key;
+                int newSrc = kv.Value;
+                int e = _head[oldSrc];
+                while (e != 0)
+                {
+                    if (idMap.TryGetValue(_to[e], out int newDst))
+                    {
+                        int ne = ++nextEdgeId;
+                        newTo[ne] = newDst;
+                        newRel[ne] = _relation[e];
+                        newWeights[ne] = _weights[e];
+                        newNext[ne] = newHead[newSrc];
+                        newHead[newSrc] = ne;
+                    }
+                    e = _next[e];
+                }
+            }
+
+            _externalToInternalId.Clear();
+            _internalToExternalId.Clear();
+            foreach (var kv in newExtToInt)
+            {
+                _externalToInternalId[kv.Key] = kv.Value;
+                _internalToExternalId[kv.Value] = kv.Key;
+            }
+
+            _nodeMetadata = newMeta;
+            _head = newHead;
+            _nodeCount = nextNodeId;
+
+            _to = newTo;
+            _relation = newRel;
+            _next = newNext;
+            _weights = newWeights;
+            _edgeCount = nextEdgeId;
+        }
+
+        /// <summary>
         /// Returns a thread-safe outward edge enumerator for the specified external node ID.
         /// Captures an atomic snapshot under the read lock so callers cannot encounter torn reads during concurrent mutations.
         /// </summary>
