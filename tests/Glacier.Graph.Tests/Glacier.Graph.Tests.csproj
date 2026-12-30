@@ -27,6 +27,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\Glacier.Graph\Glacier.Graph.csproj" />
     <ProjectReference Include="..\..\src\Glacier.Graph.Host\Glacier.Graph.Host.csproj" />
+    <ProjectReference Include="..\..\src\Glacier.Graph.Roslyn\Glacier.Graph.Roslyn.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
 </Project>

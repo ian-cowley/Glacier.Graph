@@ -40,7 +40,7 @@ namespace Glacier.Graph.Storage
             get
             {
                 EnterReadLock();
-                try { return _nodeCount; }
+                try { return _externalToInternalId.Count; }
                 finally { ExitReadLock(); }
             }
         }

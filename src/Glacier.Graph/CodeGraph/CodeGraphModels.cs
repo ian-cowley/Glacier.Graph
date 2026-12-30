@@ -144,7 +144,9 @@ namespace Glacier.Graph.CodeGraph
         int SchemaVersion,
         string IndexedAtUtc,
         Dictionary<string, string> FileHashes,
-        Dictionary<string, string> RepoCommitShas);
+        Dictionary<string, string> RepoCommitShas,
+        List<string>? DirtyRelativePaths = null,
+        Dictionary<string, string>? CsprojHashes = null);
 
     /// <summary>
     /// Caller or dependent symbol discovered during reverse-edge traversal.
@@ -214,6 +216,20 @@ namespace Glacier.Graph.CodeGraph
                     w.WriteString(kv.Key, kv.Value);
                 }
                 w.WriteEndObject();
+                w.WriteStartArray("dirtyPaths");
+                if (meta.DirtyRelativePaths is not null)
+                {
+                    foreach (string dp in meta.DirtyRelativePaths)
+                        w.WriteStringValue(dp);
+                }
+                w.WriteEndArray();
+                w.WriteStartObject("csprojHashes");
+                if (meta.CsprojHashes is not null)
+                {
+                    foreach (var kv in meta.CsprojHashes)
+                        w.WriteString(kv.Key, kv.Value);
+                }
+                w.WriteEndObject();
                 w.WriteEndObject();
             }
             return Encoding.UTF8.GetString(ms.ToArray());
@@ -251,13 +267,38 @@ namespace Glacier.Graph.CodeGraph
                     }
                 }
 
+                var dirtyPaths = new List<string>();
+                if (root.TryGetProperty("dirtyPaths", out JsonElement dpArr) && dpArr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement item in dpArr.EnumerateArray())
+                    {
+                        if (item.ValueKind == JsonValueKind.String)
+                        {
+                            string? val = item.GetString();
+                            if (!string.IsNullOrEmpty(val)) dirtyPaths.Add(val);
+                        }
+                    }
+                }
+
+                var csprojHashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                if (root.TryGetProperty("csprojHashes", out JsonElement cpObj) && cpObj.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (JsonProperty p in cpObj.EnumerateObject())
+                    {
+                        if (p.Value.ValueKind == JsonValueKind.String)
+                            csprojHashes[p.Name] = p.Value.GetString() ?? string.Empty;
+                    }
+                }
+
                 meta = new CodeGraphWorkspaceMetadata(
                     GetString(root, "rootPath"),
                     GetString(root, "lastCommitSha"),
                     GetInt(root, "schemaVersion"),
                     GetString(root, "indexedAtUtc"),
                     fileHashes,
-                    repoShas);
+                    repoShas,
+                    dirtyPaths,
+                    csprojHashes);
                 return true;
             }
             catch (JsonException)

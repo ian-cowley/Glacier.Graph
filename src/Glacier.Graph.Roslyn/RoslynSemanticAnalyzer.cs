@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.Json;
 using System.Xml;
 using Glacier.Graph.CodeGraph;
 using Microsoft.CodeAnalysis;
@@ -21,10 +22,22 @@ namespace Glacier.Graph.Roslyn
     /// <summary>
     /// Roslyn-backed semantic resolver for C# interface dispatches, extension methods,
     /// overloaded constructors, method calls, and inheritance/interface implementation edges.
+    /// Supports <c>&lt;ImplicitUsings&gt;</c>, <c>&lt;Using&gt;</c>, <c>obj/project.assets.json</c>
+    /// NuGet references, and project <c>bin/</c> references.
     /// </summary>
     public static class RoslynSemanticAnalyzer
     {
         private static readonly HashSet<string> ExcludedDirs = new(CodeGraphIndexOptions.DefaultExcludedDirectories, StringComparer.OrdinalIgnoreCase);
+
+        private sealed class ProjectMetadata
+        {
+            public bool ImplicitUsings { get; set; }
+            public HashSet<string> Defines { get; } = new(StringComparer.Ordinal);
+            public List<string> GlobalUsings { get; } = [];
+            public HashSet<string> AssetsFiles { get; } = new(StringComparer.OrdinalIgnoreCase);
+            public HashSet<string> BinDirs { get; } = new(StringComparer.OrdinalIgnoreCase);
+            public HashSet<string> SourceProjectNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+        }
 
         public static RoslynAnalysisResult AnalyzePath(
             string targetPath,
@@ -36,19 +49,26 @@ namespace Glacier.Graph.Roslyn
             string fullTarget = Path.GetFullPath(targetPath);
             string fullRoot;
             var csFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var defines = new HashSet<string>(StringComparer.Ordinal);
+            var projMeta = new ProjectMetadata();
 
             if (File.Exists(fullTarget) && fullTarget.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
             {
                 string projDir = Path.GetDirectoryName(fullTarget) ?? Environment.CurrentDirectory;
                 fullRoot = !string.IsNullOrWhiteSpace(workspaceRoot) ? Path.GetFullPath(workspaceRoot) : projDir;
                 var visitedProjects = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                CollectProjectSources(fullTarget, visitedProjects, csFiles, defines, maxFiles);
+                CollectProjectSources(fullTarget, visitedProjects, csFiles, projMeta, maxFiles);
             }
             else if (Directory.Exists(fullTarget))
             {
                 fullRoot = !string.IsNullOrWhiteSpace(workspaceRoot) ? Path.GetFullPath(workspaceRoot) : fullTarget;
-                CollectDirectorySources(fullTarget, csFiles, maxFiles);
+                CollectDirectorySources(fullTarget, csFiles, maxFiles, rootProjDir: null);
+
+                // Opportunistically read any .csproj in target root to pick up ImplicitUsings / assets
+                foreach (string proj in Directory.EnumerateFiles(fullTarget, "*.csproj"))
+                {
+                    var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    CollectProjectSources(proj, visited, new HashSet<string>(StringComparer.OrdinalIgnoreCase), projMeta, 0);
+                }
             }
             else
             {
@@ -57,29 +77,45 @@ namespace Glacier.Graph.Roslyn
 
             var parseOptions = CSharpParseOptions.Default
                 .WithLanguageVersion(LanguageVersion.Preview)
-                .WithPreprocessorSymbols(defines);
+                .WithPreprocessorSymbols(projMeta.Defines);
 
-            var syntaxTrees = new List<SyntaxTree>(csFiles.Count);
-            var treePaths = new Dictionary<SyntaxTree, string>();
+            var syntaxTrees = new List<SyntaxTree>(csFiles.Count + 1);
+            if (projMeta.ImplicitUsings || projMeta.GlobalUsings.Count > 0)
+            {
+                var sb = new StringBuilder();
+                if (projMeta.ImplicitUsings)
+                {
+                    sb.AppendLine("global using System;");
+                    sb.AppendLine("global using System.Collections.Generic;");
+                    sb.AppendLine("global using System.IO;");
+                    sb.AppendLine("global using System.Linq;");
+                    sb.AppendLine("global using System.Net.Http;");
+                    sb.AppendLine("global using System.Threading;");
+                    sb.AppendLine("global using System.Threading.Tasks;");
+                }
+                foreach (string gu in projMeta.GlobalUsings.Distinct(StringComparer.Ordinal))
+                {
+                    sb.AppendLine(gu);
+                }
+                syntaxTrees.Add(CSharpSyntaxTree.ParseText(sb.ToString(), parseOptions, path: "__ImplicitGlobalUsings.g.cs"));
+            }
+
             foreach (string file in csFiles.OrderBy(static f => f, StringComparer.OrdinalIgnoreCase))
             {
                 string text;
                 try { text = File.ReadAllText(file, Encoding.UTF8); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
 
-                SyntaxTree tree = CSharpSyntaxTree.ParseText(text, parseOptions, path: file);
-                syntaxTrees.Add(tree);
-                treePaths[tree] = file;
+                syntaxTrees.Add(CSharpSyntaxTree.ParseText(text, parseOptions, path: file));
             }
 
-            var references = LoadFrameworkReferences(extraReferences);
+            var references = LoadReferences(projMeta, extraReferences);
             var compilation = CSharpCompilation.Create(
                 assemblyName: "Glacier.CodeGraph.RoslynAnalysis",
                 syntaxTrees: syntaxTrees,
                 references: references,
                 options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true));
 
-            // Index interface member -> concrete implementing method(s) inside this compilation
             var interfaceImpls = BuildInterfaceImplementationIndex(compilation);
 
             var edges = new List<SemanticEdgeOverride>();
@@ -116,7 +152,7 @@ namespace Glacier.Graph.Roslyn
                 {
                     if (!loc.IsInSource || loc.SourceTree is null) continue;
                     string path = loc.SourceTree.FilePath;
-                    if (string.IsNullOrEmpty(path)) continue;
+                    if (string.IsNullOrEmpty(path) || path.EndsWith("__ImplicitGlobalUsings.g.cs", StringComparison.Ordinal)) continue;
                     relFile = RelPath(path);
                     line = loc.GetLineSpan().StartLinePosition.Line + 1;
                     return true;
@@ -124,7 +160,7 @@ namespace Glacier.Graph.Roslyn
                 return false;
             }
 
-            string FormatSymbolKind(ISymbol sym) => sym switch
+            static string FormatSymbolKind(ISymbol sym) => sym switch
             {
                 IMethodSymbol m when m.MethodKind == MethodKind.Constructor => "constructor",
                 IMethodSymbol => "method",
@@ -138,7 +174,7 @@ namespace Glacier.Graph.Roslyn
                 _ => "method",
             };
 
-            string FormatSignature(ISymbol sym) => sym switch
+            static string FormatSignature(ISymbol sym) => sym switch
             {
                 IMethodSymbol m => m.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat),
                 INamedTypeSymbol t => t.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat),
@@ -147,9 +183,7 @@ namespace Glacier.Graph.Roslyn
 
             void EmitMethodEdge(IMethodSymbol caller, IMethodSymbol rawTarget, string dispatchKind)
             {
-                IMethodSymbol target = rawTarget.ReducedFrom ?? rawTarget;
-                target = target.OriginalDefinition;
-
+                IMethodSymbol target = (rawTarget.ReducedFrom ?? rawTarget).OriginalDefinition;
                 if (!TryGetSourceLocation(caller, out string srcFile, out int srcLine)) return;
                 if (!TryGetSourceLocation(target, out string dstFile, out int dstLine)) return;
 
@@ -166,7 +200,6 @@ namespace Glacier.Graph.Roslyn
                     CodeGraphRelation.Calls,
                     dispatchKind));
 
-                // For interface dispatch, also emit concrete implementation edges found in the compilation
                 if (target.ContainingType?.TypeKind == TypeKind.Interface &&
                     interfaceImpls.TryGetValue(target, out var impls))
                 {
@@ -187,17 +220,21 @@ namespace Glacier.Graph.Roslyn
 
             foreach (SyntaxTree tree in syntaxTrees)
             {
+                if (tree.FilePath.EndsWith("__ImplicitGlobalUsings.g.cs", StringComparison.Ordinal))
+                    continue;
+
                 SemanticModel model = compilation.GetSemanticModel(tree);
                 SyntaxNode root = tree.GetRoot();
 
-                // 1. Inheritance & interface implementation edges
                 foreach (TypeDeclarationSyntax typeDecl in root.DescendantNodes().OfType<TypeDeclarationSyntax>())
                 {
                     if (model.GetDeclaredSymbol(typeDecl) is not INamedTypeSymbol typeSym) continue;
                     if (!TryGetSourceLocation(typeSym, out string srcFile, out int srcLine)) continue;
 
-                    if (typeSym.BaseType is { } baseType && baseType.SpecialType != SpecialType.System_Object &&
-                        baseType.SpecialType != SpecialType.System_ValueType && baseType.SpecialType != SpecialType.System_Enum &&
+                    if (typeSym.BaseType is { } baseType &&
+                        baseType.SpecialType != SpecialType.System_Object &&
+                        baseType.SpecialType != SpecialType.System_ValueType &&
+                        baseType.SpecialType != SpecialType.System_Enum &&
                         TryGetSourceLocation(baseType.OriginalDefinition, out string baseFile, out int baseLine))
                     {
                         EmitEdge(new SemanticEdgeOverride(
@@ -218,7 +255,6 @@ namespace Glacier.Graph.Roslyn
                     }
                 }
 
-                // 2. Method / constructor call edges (including interface dispatch, extension methods, overloaded ctors)
                 foreach (BaseMethodDeclarationSyntax methodDecl in root.DescendantNodes().OfType<BaseMethodDeclarationSyntax>())
                 {
                     if (model.GetDeclaredSymbol(methodDecl) is not IMethodSymbol callerSym) continue;
@@ -228,7 +264,6 @@ namespace Glacier.Graph.Roslyn
                     string callerName = callerSym.MethodKind == MethodKind.Constructor ? callerOwner : callerSym.Name;
                     bool resolvedAny = false;
 
-                    // Constructor initializer (: this(...) / : base(...))
                     if (methodDecl is ConstructorDeclarationSyntax ctorDecl && ctorDecl.Initializer is { } init)
                     {
                         if (ResolveSymbol(model.GetSymbolInfo(init)) is IMethodSymbol initTarget)
@@ -238,7 +273,6 @@ namespace Glacier.Graph.Roslyn
                         }
                     }
 
-                    // Invocations (normal, virtual, interface dispatch, extension methods)
                     foreach (InvocationExpressionSyntax inv in methodDecl.DescendantNodes().OfType<InvocationExpressionSyntax>())
                     {
                         if (ResolveSymbol(model.GetSymbolInfo(inv)) is not IMethodSymbol target) continue;
@@ -250,7 +284,6 @@ namespace Glacier.Graph.Roslyn
                         resolvedAny = true;
                     }
 
-                    // Explicit and target-typed object creations (overloaded constructors)
                     foreach (BaseObjectCreationExpressionSyntax objCreate in methodDecl.DescendantNodes().OfType<BaseObjectCreationExpressionSyntax>())
                     {
                         if (ResolveSymbol(model.GetSymbolInfo(objCreate)) is IMethodSymbol ctorTarget)
@@ -268,7 +301,7 @@ namespace Glacier.Graph.Roslyn
             }
 
             int diagErrors = compilation.GetDiagnostics().Count(static d => d.Severity == DiagnosticSeverity.Error);
-            return new RoslynAnalysisResult(fullRoot, edges, resolvedCallers, syntaxTrees.Count, diagErrors);
+            return new RoslynAnalysisResult(fullRoot, edges, resolvedCallers, csFiles.Count, diagErrors);
         }
 
         private static ISymbol? ResolveSymbol(SymbolInfo info)
@@ -291,9 +324,7 @@ namespace Glacier.Graph.Roslyn
                     stack.Push(childNs);
 
                 foreach (INamedTypeSymbol type in ns.GetTypeMembers())
-                {
                     VisitType(type, index);
-                }
             }
 
             return index;
@@ -318,9 +349,7 @@ namespace Glacier.Graph.Roslyn
                                 index[key] = list;
                             }
                             if (!list.Contains(implMethod.OriginalDefinition, SymbolEqualityComparer.Default))
-                            {
                                 list.Add(implMethod.OriginalDefinition);
-                            }
                         }
                     }
                 }
@@ -330,8 +359,10 @@ namespace Glacier.Graph.Roslyn
                 VisitType(nested, index);
         }
 
-        private static void CollectDirectorySources(string rootDir, HashSet<string> csFiles, int maxFiles)
+        private static void CollectDirectorySources(string rootDir, HashSet<string> csFiles, int maxFiles, string? rootProjDir)
         {
+            if (maxFiles <= 0) return;
+
             var pending = new Stack<string>();
             pending.Push(rootDir);
 
@@ -345,7 +376,13 @@ namespace Glacier.Graph.Roslyn
                 foreach (string sub in subDirs)
                 {
                     string name = Path.GetFileName(sub);
-                    if (ExcludedDirs.Contains(name)) continue;
+                    if (ExcludedDirs.Contains(name) || name.StartsWith(".wt-", StringComparison.OrdinalIgnoreCase)) continue;
+                    // Skip nested sub-project directories when collecting sources for a specific .csproj
+                    if (rootProjDir is not null && !string.Equals(sub, rootProjDir, StringComparison.OrdinalIgnoreCase) &&
+                        Directory.EnumerateFiles(sub, "*.csproj").Any())
+                    {
+                        continue;
+                    }
                     pending.Push(sub);
                 }
 
@@ -365,14 +402,31 @@ namespace Glacier.Graph.Roslyn
             string csprojPath,
             HashSet<string> visitedProjects,
             HashSet<string> csFiles,
-            HashSet<string> defines,
+            ProjectMetadata meta,
             int maxFiles)
         {
             string fullProj = Path.GetFullPath(csprojPath);
             if (!visitedProjects.Add(fullProj) || !File.Exists(fullProj)) return;
 
+            meta.SourceProjectNames.Add(Path.GetFileNameWithoutExtension(fullProj));
             string projDir = Path.GetDirectoryName(fullProj) ?? Environment.CurrentDirectory;
-            CollectDirectorySources(projDir, csFiles, maxFiles);
+            if (maxFiles > 0)
+            {
+                CollectDirectorySources(projDir, csFiles, maxFiles, rootProjDir: projDir);
+            }
+
+            string assetsPath = Path.Combine(projDir, "obj", "project.assets.json");
+            if (File.Exists(assetsPath)) meta.AssetsFiles.Add(assetsPath);
+
+            foreach (string cfg in new[] { "Release", "Debug" })
+            {
+                string cfgDir = Path.Combine(projDir, "bin", cfg);
+                if (!Directory.Exists(cfgDir)) continue;
+                foreach (string tfmDir in Directory.EnumerateDirectories(cfgDir))
+                {
+                    meta.BinDirs.Add(tfmDir);
+                }
+            }
 
             var settings = new XmlReaderSettings
             {
@@ -388,26 +442,64 @@ namespace Glacier.Graph.Roslyn
                 while (reader.Read())
                 {
                     if (reader.NodeType != XmlNodeType.Element) continue;
-                    if (reader.LocalName == "DefineConstants")
+                    switch (reader.LocalName)
                     {
-                        string raw = reader.ReadElementContentAsString();
-                        foreach (string tok in raw.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                        case "AssemblyName":
                         {
-                            if (!tok.Contains("$(", StringComparison.Ordinal))
-                                defines.Add(tok);
+                            string raw = reader.ReadElementContentAsString().Trim();
+                            if (raw.Length > 0 && !raw.Contains("$(", StringComparison.Ordinal))
+                                meta.SourceProjectNames.Add(raw);
+                            break;
                         }
-                    }
-                    else if (reader.LocalName == "ProjectReference")
-                    {
-                        string? inc = reader.GetAttribute("Include");
-                        if (string.IsNullOrWhiteSpace(inc)) continue;
-                        string norm = inc
-                            .Replace("$(MSBuildThisFileDirectory)", projDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-                            .Replace('\\', Path.DirectorySeparatorChar)
-                            .Replace('/', Path.DirectorySeparatorChar);
-                        if (norm.Contains("$(", StringComparison.Ordinal)) continue;
-                        string refPath = Path.GetFullPath(Path.IsPathRooted(norm) ? norm : Path.Combine(projDir, norm));
-                        CollectProjectSources(refPath, visitedProjects, csFiles, defines, maxFiles);
+                        case "ImplicitUsings":
+                        {
+                            string raw = reader.ReadElementContentAsString().Trim();
+                            if (string.Equals(raw, "enable", StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase))
+                            {
+                                meta.ImplicitUsings = true;
+                            }
+                            break;
+                        }
+                        case "Using":
+                        {
+                            string? inc = reader.GetAttribute("Include");
+                            if (!string.IsNullOrWhiteSpace(inc))
+                            {
+                                bool isStatic = string.Equals(reader.GetAttribute("Static"), "true", StringComparison.OrdinalIgnoreCase);
+                                string? alias = reader.GetAttribute("Alias");
+                                if (!string.IsNullOrWhiteSpace(alias))
+                                    meta.GlobalUsings.Add($"global using {alias} = {inc};");
+                                else if (isStatic)
+                                    meta.GlobalUsings.Add($"global using static {inc};");
+                                else
+                                    meta.GlobalUsings.Add($"global using {inc};");
+                            }
+                            break;
+                        }
+                        case "DefineConstants":
+                        {
+                            string raw = reader.ReadElementContentAsString();
+                            foreach (string tok in raw.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                            {
+                                if (!tok.Contains("$(", StringComparison.Ordinal))
+                                    meta.Defines.Add(tok);
+                            }
+                            break;
+                        }
+                        case "ProjectReference":
+                        {
+                            string? inc = reader.GetAttribute("Include");
+                            if (string.IsNullOrWhiteSpace(inc)) continue;
+                            string norm = inc
+                                .Replace("$(MSBuildThisFileDirectory)", projDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                                .Replace('\\', Path.DirectorySeparatorChar)
+                                .Replace('/', Path.DirectorySeparatorChar);
+                            if (norm.Contains("$(", StringComparison.Ordinal)) continue;
+                            string refPath = Path.GetFullPath(Path.IsPathRooted(norm) ? norm : Path.Combine(projDir, norm));
+                            CollectProjectSources(refPath, visitedProjects, csFiles, meta, maxFiles);
+                            break;
+                        }
                     }
                 }
             }
@@ -416,39 +508,117 @@ namespace Glacier.Graph.Roslyn
             }
         }
 
-        private static List<MetadataReference> LoadFrameworkReferences(IEnumerable<string>? extraReferences)
+        private static List<MetadataReference> LoadReferences(ProjectMetadata meta, IEnumerable<string>? extraReferences)
         {
             var refs = new List<MetadataReference>();
             var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void TryAddFile(string dllPath)
+            {
+                if (!File.Exists(dllPath)) return;
+                string name = Path.GetFileNameWithoutExtension(dllPath);
+                if (meta.SourceProjectNames.Contains(name)) return;
+                if (!seenNames.Add(name)) return;
+                try { refs.Add(MetadataReference.CreateFromFile(dllPath)); }
+                catch { }
+            }
 
             void TryAddDir(string? dir)
             {
                 if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
                 foreach (string dll in Directory.EnumerateFiles(dir, "*.dll"))
                 {
-                    string name = Path.GetFileNameWithoutExtension(dll);
-                    if (!seenNames.Add(name)) continue;
-                    try { refs.Add(MetadataReference.CreateFromFile(dll)); }
-                    catch { }
+                    TryAddFile(dll);
                 }
             }
 
+            // 1. Active .NET shared framework DLLs
             TryAddDir(Path.GetDirectoryName(typeof(object).Assembly.Location));
 
+            // 2. NuGet compile/runtime DLLs from obj/project.assets.json
+            foreach (string assetsFile in meta.AssetsFiles)
+            {
+                LoadAssetsReferences(assetsFile, TryAddFile);
+            }
+
+            // 3. Project/sibling bin output DLLs (prefer Release over Debug because HashSet order)
+            foreach (string binDir in meta.BinDirs.OrderByDescending(static d => d.Contains("Release", StringComparison.OrdinalIgnoreCase)))
+            {
+                TryAddDir(binDir);
+            }
+
+            // 4. Explicit caller --ref DLLs or directories
             if (extraReferences is not null)
             {
                 foreach (string path in extraReferences)
                 {
                     if (Directory.Exists(path)) TryAddDir(path);
-                    else if (File.Exists(path) && seenNames.Add(Path.GetFileNameWithoutExtension(path)))
-                    {
-                        try { refs.Add(MetadataReference.CreateFromFile(path)); }
-                        catch { }
-                    }
+                    else TryAddFile(path);
                 }
             }
 
             return refs;
+        }
+
+        private static void LoadAssetsReferences(string assetsPath, Action<string> addDll)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(assetsPath, Encoding.UTF8));
+                JsonElement root = doc.RootElement;
+
+                var packageFolders = new List<string>();
+                if (root.TryGetProperty("packageFolders", out JsonElement pfObj) && pfObj.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (JsonProperty p in pfObj.EnumerateObject())
+                        packageFolders.Add(p.Name);
+                }
+
+                var libPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                if (root.TryGetProperty("libraries", out JsonElement libsObj) && libsObj.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (JsonProperty p in libsObj.EnumerateObject())
+                    {
+                        if (p.Value.TryGetProperty("type", out JsonElement t) && t.GetString() == "package" &&
+                            p.Value.TryGetProperty("path", out JsonElement pathEl) && pathEl.GetString() is string lp)
+                        {
+                            libPaths[p.Name] = lp;
+                        }
+                    }
+                }
+
+                if (!root.TryGetProperty("targets", out JsonElement targetsObj) || targetsObj.ValueKind != JsonValueKind.Object)
+                    return;
+
+                foreach (JsonProperty target in targetsObj.EnumerateObject())
+                {
+                    if (target.Value.ValueKind != JsonValueKind.Object) continue;
+                    foreach (JsonProperty pkg in target.Value.EnumerateObject())
+                    {
+                        if (!libPaths.TryGetValue(pkg.Name, out string? pkgRelPath)) continue;
+                        if (!pkg.Value.TryGetProperty("compile", out JsonElement compileObj) || compileObj.ValueKind != JsonValueKind.Object)
+                            continue;
+
+                        foreach (JsonProperty dllEntry in compileObj.EnumerateObject())
+                        {
+                            if (!dllEntry.Name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)) continue;
+                            if (dllEntry.Name.EndsWith("_._", StringComparison.Ordinal)) continue;
+                            foreach (string folder in packageFolders)
+                            {
+                                string candidate = Path.Combine(folder, pkgRelPath, dllEntry.Name.Replace('/', Path.DirectorySeparatorChar));
+                                if (File.Exists(candidate))
+                                {
+                                    addDll(candidate);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
         }
     }
 }

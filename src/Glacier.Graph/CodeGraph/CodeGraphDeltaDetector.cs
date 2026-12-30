@@ -17,16 +17,23 @@ namespace Glacier.Graph.CodeGraph
         int SkippedCount,
         Dictionary<string, string> NewFileHashes,
         Dictionary<string, string> CurrentRepoCommitShas,
+        List<string> CurrentDirtyRelativePaths,
+        Dictionary<string, string> NewCsprojHashes,
+        bool ManifestChanged,
         string PrimaryCommitSha,
         bool UsedGitFastPath);
 
     /// <summary>
-    /// Detects modified, added, and deleted source files across single-repo and multi-repo
-    /// workspaces using git diff / status fast-paths verified by SHA-256 content hashes.
+    /// Detects modified, added, deleted, and reverted source/manifest files across single-repo
+    /// and nested multi-repo workspaces (e.g. a root repo containing child git repos) using
+    /// parallel git diff/status fast-paths verified by SHA-256 content hashes.
     /// </summary>
     internal static class CodeGraphDeltaDetector
     {
         private const int GitTimeoutMs = 10_000;
+
+        public static bool IsExcludedDirName(string name, HashSet<string> excludeDirectories) =>
+            excludeDirectories.Contains(name) || name.StartsWith(".wt-", StringComparison.OrdinalIgnoreCase);
 
         public static string ComputeFileSha256(string filePath)
         {
@@ -51,7 +58,8 @@ namespace Glacier.Graph.CodeGraph
             Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Replace('\\', '/');
 
         /// <summary>
-        /// Discovers git roots: either <paramref name="fullRoot"/> itself or immediate child directories containing a <c>.git</c> entry.
+        /// Discovers git roots at <paramref name="fullRoot"/> AND any immediate child directories
+        /// containing a <c>.git</c> entry (supporting nested multi-repo workspaces like <c>PolarsPlus</c>).
         /// </summary>
         public static List<string> DiscoverGitRoots(string fullRoot, HashSet<string> excludeDirectories)
         {
@@ -59,7 +67,6 @@ namespace Glacier.Graph.CodeGraph
             if (HasGitEntry(fullRoot))
             {
                 roots.Add(fullRoot);
-                return roots;
             }
 
             try
@@ -67,7 +74,7 @@ namespace Glacier.Graph.CodeGraph
                 foreach (string subDir in Directory.EnumerateDirectories(fullRoot))
                 {
                     string name = Path.GetFileName(subDir);
-                    if (excludeDirectories.Contains(name)) continue;
+                    if (IsExcludedDirName(name, excludeDirectories)) continue;
                     if (HasGitEntry(subDir))
                     {
                         roots.Add(subDir);
@@ -122,6 +129,75 @@ namespace Glacier.Graph.CodeGraph
             return result;
         }
 
+        /// <summary>
+        /// Collects currently dirty/untracked relative paths across all discovered git roots so
+        /// subsequent incremental runs can detect reverts/deletions of previously dirty files.
+        /// </summary>
+        public static List<string> CollectDirtyRelativePaths(
+            string fullRoot,
+            List<string> gitRoots,
+            HashSet<string> excludeDirectories)
+        {
+            if (gitRoots.Count == 0) return [];
+
+            var dirty = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+            Parallel.ForEach(
+                gitRoots,
+                new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 1, 8) },
+                repoDir =>
+                {
+                    if (TryRunGit(repoDir, out string statusOut, "status", "--porcelain=v1", "-z", "-uall"))
+                    {
+                        CollectGitStatusPaths(fullRoot, repoDir, statusOut, dirty);
+                    }
+                });
+
+            return dirty.Keys
+                .Where(p => !IsExcludedRelativePath(p, excludeDirectories))
+                .OrderBy(static p => p, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        public static Dictionary<string, string> CollectCsprojHashes(string fullRoot, HashSet<string> excludeDirectories)
+        {
+            var hashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var pendingDirs = new Stack<string>();
+            pendingDirs.Push(fullRoot);
+
+            while (pendingDirs.Count > 0)
+            {
+                string dir = pendingDirs.Pop();
+                IEnumerable<string> subDirs;
+                try { subDirs = Directory.EnumerateDirectories(dir); }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { continue; }
+
+                foreach (string subDir in subDirs)
+                {
+                    string name = Path.GetFileName(subDir);
+                    if (IsExcludedDirName(name, excludeDirectories)) continue;
+                    var di = new DirectoryInfo(subDir);
+                    if (di.LinkTarget is not null || !di.Exists) continue;
+                    pendingDirs.Push(subDir);
+                }
+
+                IEnumerable<string> files;
+                try { files = Directory.EnumerateFiles(dir, "*.csproj"); }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { continue; }
+
+                foreach (string file in files)
+                {
+                    try
+                    {
+                        string rel = Path.GetRelativePath(fullRoot, file).Replace('\\', '/');
+                        hashes[rel] = ComputeFileSha256(file);
+                    }
+                    catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { }
+                }
+            }
+
+            return hashes;
+        }
+
         public static DeltaDetectionResult DetectChanges(
             string fullRoot,
             CodeGraphIndexOptions options,
@@ -155,68 +231,78 @@ namespace Glacier.Graph.CodeGraph
                 return CodeLanguageScanner.DetectLanguage(filePath) is not null;
             }
 
-            bool IsExcludedRelativePath(string relPath)
-            {
-                string[] parts = relPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
-                for (int i = 0; i < parts.Length - 1; i++)
-                {
-                    if (options.ExcludeDirectories.Contains(parts[i]))
-                        return true;
-                }
-                return false;
-            }
-
             List<string> gitRoots = DiscoverGitRoots(fullRoot, options.ExcludeDirectories);
             Dictionary<string, string> currentRepoShas = CollectRepoCommitShas(fullRoot, gitRoots, out string primaryCommitSha);
 
             var changed = new List<string>();
             var deleted = new List<string>();
             var newHashes = new Dictionary<string, string>(previousMeta.FileHashes, StringComparer.OrdinalIgnoreCase);
+            var prevCsprojHashes = previousMeta.CsprojHashes ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var newCsprojHashes = new Dictionary<string, string>(prevCsprojHashes, StringComparer.OrdinalIgnoreCase);
+            bool manifestChanged = false;
             int unchanged = 0;
             int skipped = 0;
 
             bool canUseGitFastPath = gitRoots.Count > 0 && previousMeta.RepoCommitShas.Count > 0;
-            bool isSingleRootGit = canUseGitFastPath && gitRoots.Count == 1 && string.Equals(ToRepoKey(fullRoot, gitRoots[0]), ".", StringComparison.Ordinal);
-            bool allTopLevelDirsAreGit = false;
-            if (canUseGitFastPath && !isSingleRootGit)
+            bool isSingleRootOnly = canUseGitFastPath && gitRoots.Count == 1 && string.Equals(ToRepoKey(fullRoot, gitRoots[0]), ".", StringComparison.Ordinal);
+
+            // When child repos exist, verify every non-excluded top-level dir is either covered by a child git root
+            // or by the outer root git repo (if "." is in gitRoots).
+            bool hasOuterRootGit = gitRoots.Any(r => string.Equals(ToRepoKey(fullRoot, r), ".", StringComparison.Ordinal));
+            bool allTopLevelCovered = isSingleRootOnly || hasOuterRootGit;
+            if (canUseGitFastPath && !allTopLevelCovered)
             {
-                allTopLevelDirsAreGit = true;
-                var gitSet = new HashSet<string>(gitRoots.Select(r => Path.GetFullPath(r).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)), StringComparer.OrdinalIgnoreCase);
+                allTopLevelCovered = true;
+                var gitSet = new HashSet<string>(
+                    gitRoots.Select(r => Path.GetFullPath(r).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)),
+                    StringComparer.OrdinalIgnoreCase);
                 try
                 {
                     foreach (string subDir in Directory.EnumerateDirectories(fullRoot))
                     {
                         string name = Path.GetFileName(subDir);
-                        if (options.ExcludeDirectories.Contains(name)) continue;
+                        if (IsExcludedDirName(name, options.ExcludeDirectories)) continue;
                         string norm = Path.GetFullPath(subDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
                         if (!gitSet.Contains(norm))
                         {
-                            allTopLevelDirsAreGit = false;
+                            allTopLevelCovered = false;
                             break;
                         }
                     }
 
-                    // Also ensure no supported source files exist directly in workspace root
                     foreach (string file in Directory.EnumerateFiles(fullRoot))
                     {
-                        if (IsSupportedSourceFile(file))
+                        if (IsSupportedSourceFile(file) || file.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
                         {
-                            allTopLevelDirsAreGit = false;
+                            allTopLevelCovered = false;
                             break;
                         }
                     }
                 }
                 catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
                 {
-                    allTopLevelDirsAreGit = false;
+                    allTopLevelCovered = false;
                 }
             }
 
-            if (canUseGitFastPath && (isSingleRootGit || allTopLevelDirsAreGit))
+            if (canUseGitFastPath && allTopLevelCovered)
             {
                 var candidatePaths = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+                var currentDirty = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
                 bool anyRepoFallbackNeeded = false;
                 object fallbackLock = new();
+
+                // Always re-check files that were dirty/untracked in the previous snapshot (catches reverts & deletions!)
+                if (previousMeta.DirtyRelativePaths is not null)
+                {
+                    foreach (string prevDirty in previousMeta.DirtyRelativePaths)
+                    {
+                        if (!string.IsNullOrWhiteSpace(prevDirty))
+                        {
+                            candidatePaths[prevDirty] = 0;
+                        }
+                    }
+                }
 
                 Parallel.ForEach(
                     gitRoots,
@@ -247,6 +333,7 @@ namespace Glacier.Graph.CodeGraph
                             lock (fallbackLock) anyRepoFallbackNeeded = true;
                             return;
                         }
+                        CollectGitStatusPaths(fullRoot, repoDir, statusOut, currentDirty);
                         CollectGitStatusPaths(fullRoot, repoDir, statusOut, candidatePaths);
                     });
 
@@ -257,9 +344,34 @@ namespace Glacier.Graph.CodeGraph
 
                     foreach (string relPath in candidatePaths.Keys)
                     {
-                        if (IsExcludedRelativePath(relPath)) continue;
+                        if (IsExcludedRelativePath(relPath, options.ExcludeDirectories)) continue;
                         string fullPath = Path.GetFullPath(Path.Combine(fullRoot, relPath));
                         if (!IsInsideRoot(fullPath)) continue;
+
+                        if (fullPath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!File.Exists(fullPath))
+                            {
+                                if (newCsprojHashes.Remove(relPath))
+                                    manifestChanged = true;
+                            }
+                            else
+                            {
+                                try
+                                {
+                                    string ch = ComputeFileSha256(fullPath);
+                                    if (!prevCsprojHashes.TryGetValue(relPath, out string? oldCh) ||
+                                        !string.Equals(oldCh, ch, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        newCsprojHashes[relPath] = ch;
+                                        manifestChanged = true;
+                                    }
+                                }
+                                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { }
+                            }
+                            continue;
+                        }
+
                         if (!IsSupportedSourceFile(fullPath)) continue;
 
                         if (!File.Exists(fullPath))
@@ -302,6 +414,7 @@ namespace Glacier.Graph.CodeGraph
 
                     changed.AddRange(changedSet);
                     deleted.AddRange(deletedSet);
+
                     int modifiedExisting = 0;
                     foreach (string rel in changedSet)
                     {
@@ -310,6 +423,11 @@ namespace Glacier.Graph.CodeGraph
                     }
                     unchanged = Math.Max(0, previousMeta.FileHashes.Count - modifiedExisting - deleted.Count);
 
+                    var dirtyList = currentDirty.Keys
+                        .Where(p => !IsExcludedRelativePath(p, options.ExcludeDirectories))
+                        .OrderBy(static p => p, StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+
                     return new DeltaDetectionResult(
                         changed,
                         deleted,
@@ -317,6 +435,9 @@ namespace Glacier.Graph.CodeGraph
                         skipped,
                         newHashes,
                         currentRepoShas,
+                        dirtyList,
+                        newCsprojHashes,
+                        manifestChanged,
                         primaryCommitSha,
                         UsedGitFastPath: true);
                 }
@@ -325,6 +446,7 @@ namespace Glacier.Graph.CodeGraph
             // Full SHA-256 fallback (non-git workspace, mixed folders, or invalid previous commit)
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var rebuiltHashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var rebuiltCsproj = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var pendingDirs = new Stack<string>();
             pendingDirs.Push(fullRoot);
             int fileCount = 0;
@@ -342,7 +464,7 @@ namespace Glacier.Graph.CodeGraph
 
                 foreach (string subDir in subDirs)
                 {
-                    if (options.ExcludeDirectories.Contains(Path.GetFileName(subDir))) continue;
+                    if (IsExcludedDirName(Path.GetFileName(subDir), options.ExcludeDirectories)) continue;
                     var di = new DirectoryInfo(subDir);
                     if (IsEscapingLink(di)) { skipped++; continue; }
                     if (!di.Exists) continue;
@@ -359,7 +481,24 @@ namespace Glacier.Graph.CodeGraph
 
                 foreach (string filePath in files)
                 {
-                    if (fileCount >= options.MaxFiles) break;
+                    if (filePath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+                    {
+                        try
+                        {
+                            string relProj = Path.GetRelativePath(fullRoot, filePath).Replace('\\', '/');
+                            string ch = ComputeFileSha256(filePath);
+                            rebuiltCsproj[relProj] = ch;
+                            if (!prevCsprojHashes.TryGetValue(relProj, out string? oldCh) ||
+                                !string.Equals(oldCh, ch, StringComparison.OrdinalIgnoreCase))
+                            {
+                                manifestChanged = true;
+                            }
+                        }
+                        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { }
+                        continue;
+                    }
+
+                    if (fileCount >= options.MaxFiles) continue;
                     if (!IsSupportedSourceFile(filePath)) continue;
 
                     var fi = new FileInfo(filePath);
@@ -397,11 +536,16 @@ namespace Glacier.Graph.CodeGraph
             foreach (string oldPath in previousMeta.FileHashes.Keys)
             {
                 if (!seen.Contains(oldPath))
-                {
                     deleted.Add(oldPath);
-                }
             }
 
+            foreach (string oldProj in prevCsprojHashes.Keys)
+            {
+                if (!rebuiltCsproj.ContainsKey(oldProj))
+                    manifestChanged = true;
+            }
+
+            var fallbackDirty = CollectDirtyRelativePaths(fullRoot, gitRoots, options.ExcludeDirectories);
             return new DeltaDetectionResult(
                 changed,
                 deleted,
@@ -409,8 +553,22 @@ namespace Glacier.Graph.CodeGraph
                 skipped,
                 rebuiltHashes,
                 currentRepoShas,
+                fallbackDirty,
+                rebuiltCsproj,
+                manifestChanged,
                 primaryCommitSha,
                 UsedGitFastPath: false);
+        }
+
+        private static bool IsExcludedRelativePath(string relPath, HashSet<string> excludeDirectories)
+        {
+            string[] parts = relPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < parts.Length - 1; i++)
+            {
+                if (IsExcludedDirName(parts[i], excludeDirectories))
+                    return true;
+            }
+            return false;
         }
 
         private static bool HasGitEntry(string dir) =>

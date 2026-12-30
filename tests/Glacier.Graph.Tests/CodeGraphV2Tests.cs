@@ -52,6 +52,7 @@ namespace Glacier.Graph.Tests
 
             int removed = store.RemoveNodes(["B"], compactIfSparse: false);
             Assert.Equal(1, removed);
+            Assert.Equal(2, store.NodeCount); // Live NodeCount reflects removal even before Compact()
             store.Compact();
 
             Assert.Equal(2, store.NodeCount);
@@ -198,6 +199,91 @@ namespace Glacier.Graph.Tests
                 var impact = CodeGraphQuery.FindImpact(store, "Alpha.cs", maxDepth: 3);
                 Assert.Contains(impact.AffectedFiles, static f => f.FilePath == "Beta.cs");
                 Assert.Contains(impact.AffectedFiles, static f => f.FilePath == "Gamma.cs");
+            }
+        }
+
+        [Fact]
+        public void IncrementalIndex_NestedChildGitRepo_AndDirtyRevertAndUntrackedDelete()
+        {
+            if (!TryRunGit(_tempDir, "init"))
+                return;
+            Assert.True(TryRunGit(_tempDir, "config", "user.email", "test@glacier.local"));
+            Assert.True(TryRunGit(_tempDir, "config", "user.name", "Glacier Test"));
+
+            string childRepo = Path.Combine(_tempDir, "ChildRepo");
+            Directory.CreateDirectory(childRepo);
+            Assert.True(TryRunGit(childRepo, "init"));
+            Assert.True(TryRunGit(childRepo, "config", "user.email", "test@glacier.local"));
+            Assert.True(TryRunGit(childRepo, "config", "user.name", "Glacier Test"));
+
+            WriteFile("Root.cs", "namespace R; public class RootType { public void Ping() {} }");
+            Assert.True(TryRunGit(_tempDir, "add", "Root.cs"));
+            Assert.True(TryRunGit(_tempDir, "commit", "-m", "root-v1"));
+
+            WriteFile("ChildRepo/Service.cs", "namespace C; public class ChildService { public void OriginalMethod() {} }");
+            Assert.True(TryRunGit(childRepo, "add", "Service.cs"));
+            Assert.True(TryRunGit(childRepo, "commit", "-m", "child-v1"));
+
+            // Leave tracked file dirty AND add an untracked file before run 1
+            WriteFile("ChildRepo/Service.cs", "namespace C; public class ChildService { public void DirtyMethod() {} }");
+            WriteFile("ChildRepo/TempUntracked.cs", "namespace C; public class TempUntracked { public void Temp() {} }");
+
+            var fullOpts = new CodeGraphIndexOptions { IncludeWorkspaceManifest = false };
+            var incOpts = new CodeGraphIndexOptions { Incremental = true, IncludeWorkspaceManifest = false };
+
+            var (store, _) = CodeGraphIndexer.IndexDirectory(_tempDir, fullOpts);
+            using (store)
+            {
+                Assert.NotEmpty(CodeGraphQuery.FindSymbols(store, "DirtyMethod"));
+                Assert.NotEmpty(CodeGraphQuery.FindSymbols(store, "TempUntracked"));
+
+                // Now revert tracked file and delete untracked file — prevSha == curSha AND git status is clean!
+                Assert.True(TryRunGit(childRepo, "checkout", "--", "Service.cs"));
+                File.Delete(Path.Combine(childRepo, "TempUntracked.cs"));
+
+                CodeGraphIndexStats deltaStats = CodeGraphIndexer.IndexDirectory(_tempDir, store, incOpts);
+                Assert.True(deltaStats.Incremental);
+                Assert.Equal(1, deltaStats.FilesReindexed);
+                Assert.Equal(1, deltaStats.FilesRemoved);
+                Assert.Empty(CodeGraphQuery.FindSymbols(store, "DirtyMethod"));
+                Assert.Empty(CodeGraphQuery.FindSymbols(store, "TempUntracked"));
+                Assert.NotEmpty(CodeGraphQuery.FindSymbols(store, "OriginalMethod"));
+            }
+        }
+
+        [Fact]
+        public void IncrementalIndex_CsprojChange_RefreshesWorkspaceManifest()
+        {
+            WriteFile("RepoA/RepoA.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                </Project>
+                """);
+            WriteFile("RepoA/A.cs", "namespace A; public class Alpha {}");
+            WriteFile("RepoB/RepoB.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                </Project>
+                """);
+            WriteFile("RepoB/B.cs", "namespace B; public class Beta {}");
+
+            var fullOpts = new CodeGraphIndexOptions { IncludeWorkspaceManifest = true };
+            var incOpts = new CodeGraphIndexOptions { Incremental = true, IncludeWorkspaceManifest = true };
+
+            var (store, _) = CodeGraphIndexer.IndexDirectory(_tempDir, fullOpts);
+            using (store)
+            {
+                Assert.False(store.TryGetEdgeWeight("repo:RepoB", "repo:RepoA", CodeGraphRelation.DependsOnRepo, out _));
+
+                WriteFile("RepoB/RepoB.csproj", """
+                    <Project Sdk="Microsoft.NET.Sdk">
+                      <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                      <ItemGroup><ProjectReference Include="..\RepoA\RepoA.csproj" /></ItemGroup>
+                    </Project>
+                    """);
+
+                CodeGraphIndexer.IndexDirectory(_tempDir, store, incOpts);
+                Assert.True(store.TryGetEdgeWeight("repo:RepoB", "repo:RepoA", CodeGraphRelation.DependsOnRepo, out _));
             }
         }
 

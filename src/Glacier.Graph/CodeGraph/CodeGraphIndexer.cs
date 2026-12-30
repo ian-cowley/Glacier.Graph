@@ -112,21 +112,27 @@ namespace Glacier.Graph.CodeGraph
 
             if (delta.ChangedOrAddedRelativePaths.Count == 0 && delta.DeletedRelativePaths.Count == 0)
             {
+                if (delta.ManifestChanged && options.IncludeWorkspaceManifest)
+                {
+                    RefreshWorkspaceManifest(fullRoot, store, options, stats);
+                }
+
                 if (!string.IsNullOrWhiteSpace(options.SemanticOverlayPath) && File.Exists(options.SemanticOverlayPath))
                 {
                     stats.SemanticEdgesApplied = CodeGraphSemanticOverlay.ApplyFromFile(store, options.SemanticOverlayPath);
                 }
 
-                // Persist updated commit SHA if HEAD moved with no code changes (e.g. docs-only commit)
+                // Persist updated commit SHA / dirty paths / csproj hashes if HEAD moved or dirty file reverted
                 var updatedMeta = new CodeGraphWorkspaceMetadata(
                     normalizedRoot,
                     delta.PrimaryCommitSha,
                     CodeGraphJson.CurrentSchemaVersion,
                     DateTime.UtcNow.ToString("O"),
                     delta.NewFileHashes,
-                    delta.CurrentRepoCommitShas);
+                    delta.CurrentRepoCommitShas,
+                    delta.CurrentDirtyRelativePaths,
+                    delta.NewCsprojHashes);
                 store.AddNode(CodeGraphJson.MetaNodeId, CodeGraphJson.SerializeCodeGraphMetadata(updatedMeta));
-                // Force overwrite since AddNode skips empty -> here non-empty always overwrites
                 sw.Stop();
                 stats.TotalNodes = store.NodeCount;
                 stats.TotalEdges = store.EdgeCount;
@@ -480,6 +486,11 @@ namespace Glacier.Graph.CodeGraph
                 }
             }
 
+            if (delta.ManifestChanged && options.IncludeWorkspaceManifest)
+            {
+                RefreshWorkspaceManifest(fullRoot, store, options, stats);
+            }
+
             if (!string.IsNullOrWhiteSpace(options.SemanticOverlayPath) && File.Exists(options.SemanticOverlayPath))
             {
                 stats.SemanticEdgesApplied = CodeGraphSemanticOverlay.ApplyFromFile(store, options.SemanticOverlayPath);
@@ -491,7 +502,9 @@ namespace Glacier.Graph.CodeGraph
                 CodeGraphJson.CurrentSchemaVersion,
                 DateTime.UtcNow.ToString("O"),
                 delta.NewFileHashes,
-                delta.CurrentRepoCommitShas);
+                delta.CurrentRepoCommitShas,
+                delta.CurrentDirtyRelativePaths,
+                delta.NewCsprojHashes);
             store.AddNode(CodeGraphJson.MetaNodeId, CodeGraphJson.SerializeCodeGraphMetadata(finalMeta));
 
             sw.Stop();
@@ -561,7 +574,7 @@ namespace Glacier.Graph.CodeGraph
                 foreach (string subDir in subDirs)
                 {
                     string name = Path.GetFileName(subDir);
-                    if (options.ExcludeDirectories.Contains(name)) continue;
+                    if (CodeGraphDeltaDetector.IsExcludedDirName(name, options.ExcludeDirectories)) continue;
 
                     var di = new DirectoryInfo(subDir);
                     if (IsEscapingLink(di))
@@ -729,6 +742,8 @@ namespace Glacier.Graph.CodeGraph
             // Persist delta-indexing metadata inside GraphStore
             List<string> gitRoots = CodeGraphDeltaDetector.DiscoverGitRoots(fullRoot, options.ExcludeDirectories);
             Dictionary<string, string> repoShas = CodeGraphDeltaDetector.CollectRepoCommitShas(fullRoot, gitRoots, out string primarySha);
+            List<string> dirtyPaths = CodeGraphDeltaDetector.CollectDirtyRelativePaths(fullRoot, gitRoots, options.ExcludeDirectories);
+            Dictionary<string, string> csprojHashes = CodeGraphDeltaDetector.CollectCsprojHashes(fullRoot, options.ExcludeDirectories);
             stats.LastCommitSha = primarySha;
 
             var meta = new CodeGraphWorkspaceMetadata(
@@ -737,7 +752,9 @@ namespace Glacier.Graph.CodeGraph
                 CodeGraphJson.CurrentSchemaVersion,
                 DateTime.UtcNow.ToString("O"),
                 fileHashes,
-                repoShas);
+                repoShas,
+                dirtyPaths,
+                csprojHashes);
             store.AddNode(CodeGraphJson.MetaNodeId, CodeGraphJson.SerializeCodeGraphMetadata(meta));
 
             sw.Stop();
@@ -925,6 +942,49 @@ namespace Glacier.Graph.CodeGraph
             CodeGraphRelation.Imports => CodeGraphRelation.ImportedBy,
             _ => null,
         };
+
+        private static void RefreshWorkspaceManifest(
+            string fullRoot,
+            GraphStore store,
+            CodeGraphIndexOptions options,
+            CodeGraphIndexStats stats)
+        {
+            string manifestRoot = !string.IsNullOrWhiteSpace(options.WorkspaceRootOverride)
+                ? Path.GetFullPath(options.WorkspaceRootOverride)
+                : fullRoot;
+            if (!Directory.Exists(manifestRoot)) return;
+
+            var staleManifestNodes = new List<string>();
+            store.EnterReadLock();
+            try
+            {
+                for (int id = 1; id <= store._nodeCount; id++)
+                {
+                    if (!store._internalToExternalId.TryGetValue(id, out string? nodeId)) continue;
+                    if (nodeId.StartsWith("repo:", StringComparison.Ordinal) ||
+                        nodeId.StartsWith("asm:", StringComparison.Ordinal) ||
+                        nodeId.StartsWith("pkg:", StringComparison.Ordinal))
+                    {
+                        staleManifestNodes.Add(nodeId);
+                    }
+                }
+            }
+            finally
+            {
+                store.ExitReadLock();
+            }
+
+            if (staleManifestNodes.Count > 0)
+            {
+                store.RemoveNodes(staleManifestNodes, compactIfSparse: false);
+            }
+
+            WorkspaceManifestStats wsStats = WorkspaceManifestScanner.ScanWorkspace(
+                manifestRoot, store, options.ExcludeDirectories, options.IncludeExternalPackages);
+            stats.ReposScanned = wsStats.ReposScanned;
+            stats.RepoDependencyEdges = wsStats.RepoDependencyEdges;
+            stats.AssemblyReferenceEdges = wsStats.AssemblyReferenceEdges;
+        }
 
         private static void AddToList<T>(Dictionary<string, List<T>> dict, string key, T value)
         {
