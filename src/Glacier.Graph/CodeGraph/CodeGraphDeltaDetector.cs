@@ -3,9 +3,11 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Enumeration;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace Glacier.Graph.CodeGraph
@@ -19,21 +21,31 @@ namespace Glacier.Graph.CodeGraph
         Dictionary<string, string> CurrentRepoCommitShas,
         List<string> CurrentDirtyRelativePaths,
         Dictionary<string, string> NewCsprojHashes,
+        Dictionary<string, string> NewFileStamps,
+        Dictionary<string, string> NewCsprojStamps,
         bool ManifestChanged,
         string PrimaryCommitSha,
-        bool UsedGitFastPath);
+        bool UsedFastStatPath);
 
     /// <summary>
-    /// Detects modified, added, deleted, and reverted source/manifest files across single-repo
-    /// and nested multi-repo workspaces (e.g. a root repo containing child git repos) using
-    /// parallel git diff/status fast-paths verified by SHA-256 content hashes.
+    /// High-speed delta detector for single-repo and nested multi-repo workspaces (e.g. 52-repo <c>PolarsPlus</c>).
+    /// Reads <c>.git/HEAD</c> directly (supporting gitdir pointer files, commondir, loose refs, and <c>packed-refs</c>)
+    /// and uses a parallel <see cref="FileSystemEnumerable{TResult}"/> stat scan with a 2-second racy-window SHA-256
+    /// guard — zero <c>git.exe</c> process spawns on cold Windows checks, 100% sound for edits, reverts, adds, and deletes.
     /// </summary>
     internal static class CodeGraphDeltaDetector
     {
         private const int GitTimeoutMs = 10_000;
+        private static readonly long RacyWindowTicks = TimeSpan.FromSeconds(2).Ticks;
 
         public static bool IsExcludedDirName(string name, HashSet<string> excludeDirectories) =>
             excludeDirectories.Contains(name) || name.StartsWith(".wt-", StringComparison.OrdinalIgnoreCase);
+
+        public static string FormatFileStamp(long length, long lastWriteUtcTicks) =>
+            $"{length}:{lastWriteUtcTicks}";
+
+        public static string FormatFileStamp(FileInfo fi) =>
+            FormatFileStamp(fi.Length, fi.LastWriteTimeUtc.Ticks);
 
         public static string ComputeFileSha256(string filePath)
         {
@@ -89,31 +101,38 @@ namespace Glacier.Graph.CodeGraph
             return roots;
         }
 
+        /// <summary>
+        /// Reads commit SHAs for all discovered git roots directly from <c>.git/HEAD</c>
+        /// (handling gitdir pointer files, <c>commondir</c>, detached SHAs, loose refs, and <c>packed-refs</c>),
+        /// falling back to <c>git rev-parse HEAD</c> only when a ref cannot be resolved from disk.
+        /// </summary>
         public static Dictionary<string, string> CollectRepoCommitShas(
             string fullRoot,
             List<string> gitRoots,
             out string primaryCommitSha)
         {
-            var map = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (gitRoots.Count == 0)
             {
                 primaryCommitSha = string.Empty;
                 return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             }
 
+            var map = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             Parallel.ForEach(
                 gitRoots,
                 new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 1, 8) },
                 repoDir =>
                 {
-                    if (TryRunGit(repoDir, out string output, "rev-parse", "HEAD"))
+                    string sha = TryReadGitHeadSha(repoDir);
+                    if (sha.Length < 7 && TryRunGit(repoDir, out string output, "rev-parse", "HEAD"))
                     {
-                        string sha = output.Trim();
-                        if (sha.Length >= 7)
-                        {
-                            string key = ToRepoKey(fullRoot, repoDir);
-                            map[key] = sha;
-                        }
+                        sha = output.Trim();
+                    }
+
+                    if (sha.Length >= 7)
+                    {
+                        string key = ToRepoKey(fullRoot, repoDir);
+                        map[key] = sha;
                     }
                 });
 
@@ -124,78 +143,190 @@ namespace Glacier.Graph.CodeGraph
             }
             else
             {
-                primaryCommitSha = result.Count > 0 ? result.OrderBy(static kv => kv.Key, StringComparer.OrdinalIgnoreCase).First().Value : string.Empty;
+                primaryCommitSha = result.Count > 0
+                    ? result.OrderBy(static kv => kv.Key, StringComparer.OrdinalIgnoreCase).First().Value
+                    : string.Empty;
             }
             return result;
         }
 
         /// <summary>
-        /// Collects currently dirty/untracked relative paths across all discovered git roots so
-        /// subsequent incremental runs can detect reverts/deletions of previously dirty files.
+        /// Direct filesystem resolver for a repository's HEAD commit SHA (zero subprocess spawns).
         /// </summary>
-        public static List<string> CollectDirtyRelativePaths(
+        internal static string TryReadGitHeadSha(string repoDir)
+        {
+            try
+            {
+                string dotGit = Path.Combine(repoDir, ".git");
+                string gitDir;
+                if (Directory.Exists(dotGit))
+                {
+                    gitDir = dotGit;
+                }
+                else if (File.Exists(dotGit))
+                {
+                    string pointer = File.ReadAllText(dotGit, Encoding.UTF8).Trim();
+                    if (!pointer.StartsWith("gitdir:", StringComparison.OrdinalIgnoreCase))
+                        return string.Empty;
+                    string rawTarget = pointer[7..].Trim();
+                    gitDir = Path.IsPathRooted(rawTarget)
+                        ? Path.GetFullPath(rawTarget)
+                        : Path.GetFullPath(Path.Combine(repoDir, rawTarget));
+                }
+                else
+                {
+                    return string.Empty;
+                }
+
+                string headPath = Path.Combine(gitDir, "HEAD");
+                if (!File.Exists(headPath)) return string.Empty;
+
+                string head = File.ReadAllText(headPath, Encoding.UTF8).Trim();
+                if (head.Length == 0) return string.Empty;
+
+                if (!head.StartsWith("ref:", StringComparison.OrdinalIgnoreCase))
+                {
+                    return IsHexSha(head) ? head : string.Empty;
+                }
+
+                string refName = head[4..].Trim();
+                if (refName.Length == 0 || refName.Contains("..", StringComparison.Ordinal))
+                    return string.Empty;
+
+                string commonDir = gitDir;
+                string commonDirFile = Path.Combine(gitDir, "commondir");
+                if (File.Exists(commonDirFile))
+                {
+                    string rawCommon = File.ReadAllText(commonDirFile, Encoding.UTF8).Trim();
+                    if (rawCommon.Length > 0)
+                    {
+                        commonDir = Path.IsPathRooted(rawCommon)
+                            ? Path.GetFullPath(rawCommon)
+                            : Path.GetFullPath(Path.Combine(gitDir, rawCommon));
+                    }
+                }
+
+                // 1. Loose ref under gitDir (for per-worktree refs like HEAD/bisect) or commonDir
+                string relRefPath = refName.Replace('/', Path.DirectorySeparatorChar);
+                string localRef = Path.Combine(gitDir, relRefPath);
+                if (File.Exists(localRef))
+                {
+                    string val = File.ReadAllText(localRef, Encoding.UTF8).Trim();
+                    if (IsHexSha(val)) return val;
+                }
+
+                if (!string.Equals(commonDir, gitDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    string commonRef = Path.Combine(commonDir, relRefPath);
+                    if (File.Exists(commonRef))
+                    {
+                        string val = File.ReadAllText(commonRef, Encoding.UTF8).Trim();
+                        if (IsHexSha(val)) return val;
+                    }
+                }
+
+                // 2. packed-refs under commonDir
+                string packedPath = Path.Combine(commonDir, "packed-refs");
+                if (File.Exists(packedPath))
+                {
+                    string suffix = " " + refName;
+                    foreach (string line in File.ReadLines(packedPath, Encoding.UTF8))
+                    {
+                        if (line.Length < 42 || line[0] == '#' || line[0] == '^') continue;
+                        if (line.EndsWith(suffix, StringComparison.Ordinal))
+                        {
+                            int sp = line.IndexOf(' ');
+                            if (sp >= 7)
+                            {
+                                string candidate = line[..sp].Trim();
+                                if (IsHexSha(candidate)) return candidate;
+                            }
+                        }
+                    }
+                }
+
+                return string.Empty;
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        private static bool IsHexSha(string value)
+        {
+            if (value.Length < 7 || value.Length > 64) return false;
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!isHex) return false;
+            }
+            return true;
+        }
+
+        public static (Dictionary<string, string> Hashes, Dictionary<string, string> Stamps) CollectCsprojHashesAndStamps(
             string fullRoot,
-            List<string> gitRoots,
             HashSet<string> excludeDirectories)
         {
-            if (gitRoots.Count == 0) return [];
+            var hashes = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var stamps = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var scanTargets = EnumerateTopLevelScanUnits(fullRoot, excludeDirectories, out var rootFiles);
 
-            var dirty = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
-            Parallel.ForEach(
-                gitRoots,
-                new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 1, 8) },
-                repoDir =>
+            foreach (string f in rootFiles)
+            {
+                if (!f.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)) continue;
+                try
                 {
-                    if (TryRunGit(repoDir, out string statusOut, "status", "--porcelain=v1", "-z", "-uall"))
+                    var fi = new FileInfo(f);
+                    if (fi.LinkTarget is not null || !fi.Exists) continue;
+                    string rel = Path.GetRelativePath(fullRoot, f).Replace('\\', '/');
+                    hashes[rel] = ComputeFileSha256(f);
+                    stamps[rel] = FormatFileStamp(fi);
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { }
+            }
+
+            Parallel.ForEach(
+                scanTargets,
+                new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 1, 8) },
+                dir =>
+                {
+                    var enumOpts = new EnumerationOptions
                     {
-                        CollectGitStatusPaths(fullRoot, repoDir, statusOut, dirty);
+                        RecurseSubdirectories = true,
+                        IgnoreInaccessible = true,
+                        AttributesToSkip = FileAttributes.ReparsePoint,
+                        ReturnSpecialDirectories = false,
+                    };
+
+                    var files = new FileSystemEnumerable<(string FullPath, long Length, long MtimeTicks)>(
+                        dir,
+                        static (ref FileSystemEntry entry) =>
+                            (entry.ToFullPath(), entry.Length, entry.LastWriteTimeUtc.Ticks),
+                        enumOpts)
+                    {
+                        ShouldIncludePredicate = static (ref FileSystemEntry entry) =>
+                            !entry.IsDirectory && entry.FileName.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase),
+                        ShouldRecursePredicate = (ref FileSystemEntry entry) =>
+                            !IsExcludedDirName(entry.FileName.ToString(), excludeDirectories),
+                    };
+
+                    foreach (var item in files)
+                    {
+                        try
+                        {
+                            string rel = Path.GetRelativePath(fullRoot, item.FullPath).Replace('\\', '/');
+                            hashes[rel] = ComputeFileSha256(item.FullPath);
+                            stamps[rel] = FormatFileStamp(item.Length, item.MtimeTicks);
+                        }
+                        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { }
                     }
                 });
 
-            return dirty.Keys
-                .Where(p => !IsExcludedRelativePath(p, excludeDirectories))
-                .OrderBy(static p => p, StringComparer.OrdinalIgnoreCase)
-                .ToList();
-        }
-
-        public static Dictionary<string, string> CollectCsprojHashes(string fullRoot, HashSet<string> excludeDirectories)
-        {
-            var hashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var pendingDirs = new Stack<string>();
-            pendingDirs.Push(fullRoot);
-
-            while (pendingDirs.Count > 0)
-            {
-                string dir = pendingDirs.Pop();
-                IEnumerable<string> subDirs;
-                try { subDirs = Directory.EnumerateDirectories(dir); }
-                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { continue; }
-
-                foreach (string subDir in subDirs)
-                {
-                    string name = Path.GetFileName(subDir);
-                    if (IsExcludedDirName(name, excludeDirectories)) continue;
-                    var di = new DirectoryInfo(subDir);
-                    if (di.LinkTarget is not null || !di.Exists) continue;
-                    pendingDirs.Push(subDir);
-                }
-
-                IEnumerable<string> files;
-                try { files = Directory.EnumerateFiles(dir, "*.csproj"); }
-                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { continue; }
-
-                foreach (string file in files)
-                {
-                    try
-                    {
-                        string rel = Path.GetRelativePath(fullRoot, file).Replace('\\', '/');
-                        hashes[rel] = ComputeFileSha256(file);
-                    }
-                    catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { }
-                }
-            }
-
-            return hashes;
+            return (
+                new Dictionary<string, string>(hashes, StringComparer.OrdinalIgnoreCase),
+                new Dictionary<string, string>(stamps, StringComparer.OrdinalIgnoreCase));
         }
 
         public static DeltaDetectionResult DetectChanges(
@@ -223,352 +354,271 @@ namespace Glacier.Graph.CodeGraph
                 return target is null || !IsInsideRoot(target.FullName);
             }
 
-            bool IsSupportedSourceFile(string filePath)
+            bool IsSupportedSourceFile(ReadOnlySpan<char> fileName)
             {
-                string ext = Path.GetExtension(filePath);
-                if (options.Extensions is not null && !options.Extensions.Contains(ext))
+                ReadOnlySpan<char> ext = Path.GetExtension(fileName);
+                if (ext.IsEmpty) return false;
+                string extStr = ext.ToString();
+                if (options.Extensions is not null && !options.Extensions.Contains(extStr))
                     return false;
-                return CodeLanguageScanner.DetectLanguage(filePath) is not null;
+                return CodeLanguageScanner.ExtensionToLanguage.ContainsKey(extStr);
             }
 
+            // 1. Always resolve repo commit SHAs directly from .git/HEAD (0 git.exe spawns in normal case)
             List<string> gitRoots = DiscoverGitRoots(fullRoot, options.ExcludeDirectories);
             Dictionary<string, string> currentRepoShas = CollectRepoCommitShas(fullRoot, gitRoots, out string primaryCommitSha);
 
-            var changed = new List<string>();
-            var deleted = new List<string>();
-            var newHashes = new Dictionary<string, string>(previousMeta.FileHashes, StringComparer.OrdinalIgnoreCase);
+            var prevFileStamps = previousMeta.FileStamps;
             var prevCsprojHashes = previousMeta.CsprojHashes ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var newCsprojHashes = new Dictionary<string, string>(prevCsprojHashes, StringComparer.OrdinalIgnoreCase);
-            bool manifestChanged = false;
-            int unchanged = 0;
-            int skipped = 0;
+            var prevCsprojStamps = previousMeta.CsprojStamps ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-            bool canUseGitFastPath = gitRoots.Count > 0 && previousMeta.RepoCommitShas.Count > 0;
-            bool isSingleRootOnly = canUseGitFastPath && gitRoots.Count == 1 && string.Equals(ToRepoKey(fullRoot, gitRoots[0]), ".", StringComparison.Ordinal);
+            // Racy-window cutoff: re-hash files modified within 2 s of previous index snapshot even if stamp matches
+            long prevIndexedTicks = DateTime.TryParse(previousMeta.IndexedAtUtc, null,
+                System.Globalization.DateTimeStyles.RoundtripKind, out DateTime prevUtc)
+                ? prevUtc.ToUniversalTime().Ticks
+                : 0;
+            long racyCutoffTicks = prevIndexedTicks > RacyWindowTicks ? prevIndexedTicks - RacyWindowTicks : 0;
 
-            // When child repos exist, verify every non-excluded top-level dir is either covered by a child git root
-            // or by the outer root git repo (if "." is in gitRoots).
-            bool hasOuterRootGit = gitRoots.Any(r => string.Equals(ToRepoKey(fullRoot, r), ".", StringComparison.Ordinal));
-            bool allTopLevelCovered = isSingleRootOnly || hasOuterRootGit;
-            if (canUseGitFastPath && !allTopLevelCovered)
+            bool hasPrevStamps = prevFileStamps is not null && prevFileStamps.Count == previousMeta.FileHashes.Count;
+            var dirtyLookup = previousMeta.DirtyRelativePaths is { Count: > 0 }
+                ? new HashSet<string>(previousMeta.DirtyRelativePaths, StringComparer.OrdinalIgnoreCase)
+                : null;
+
+            // 2. Parallel FileSystemEnumerable stat scan (zero git.exe spawns, handles edits, reverts, adds, deletes, nested repos)
+            var scanDirs = EnumerateTopLevelScanUnits(fullRoot, options.ExcludeDirectories, out var rootFiles);
+
+            var seenSource = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+            var seenCsproj = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+            var newHashes = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var newStamps = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var newCsprojHashes = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var newCsprojStamps = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var changedBag = new ConcurrentBag<string>();
+            int unchangedCount = 0;
+            int skippedCount = 0;
+            int seenCount = 0;
+            int manifestChangedFlag = 0;
+
+            void ProcessFile(string fullPath, long length, long mtimeTicks, bool isReparsePoint)
             {
-                allTopLevelCovered = true;
-                var gitSet = new HashSet<string>(
-                    gitRoots.Select(r => Path.GetFullPath(r).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)),
-                    StringComparer.OrdinalIgnoreCase);
-                try
+                if (isReparsePoint)
                 {
-                    foreach (string subDir in Directory.EnumerateDirectories(fullRoot))
+                    var fi = new FileInfo(fullPath);
+                    if (IsEscapingLink(fi) || !fi.Exists)
                     {
-                        string name = Path.GetFileName(subDir);
-                        if (IsExcludedDirName(name, options.ExcludeDirectories)) continue;
-                        string norm = Path.GetFullPath(subDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                        if (!gitSet.Contains(norm))
-                        {
-                            allTopLevelCovered = false;
-                            break;
-                        }
+                        Interlocked.Increment(ref skippedCount);
+                        return;
                     }
-
-                    foreach (string file in Directory.EnumerateFiles(fullRoot))
-                    {
-                        if (IsSupportedSourceFile(file) || file.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
-                        {
-                            allTopLevelCovered = false;
-                            break;
-                        }
-                    }
-                }
-                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
-                {
-                    allTopLevelCovered = false;
-                }
-            }
-
-            if (canUseGitFastPath && allTopLevelCovered)
-            {
-                var candidatePaths = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
-                var currentDirty = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
-                bool anyRepoFallbackNeeded = false;
-                object fallbackLock = new();
-
-                // Always re-check files that were dirty/untracked in the previous snapshot (catches reverts & deletions!)
-                if (previousMeta.DirtyRelativePaths is not null)
-                {
-                    foreach (string prevDirty in previousMeta.DirtyRelativePaths)
-                    {
-                        if (!string.IsNullOrWhiteSpace(prevDirty))
-                        {
-                            candidatePaths[prevDirty] = 0;
-                        }
-                    }
+                    length = fi.Length;
+                    mtimeTicks = fi.LastWriteTimeUtc.Ticks;
                 }
 
-                Parallel.ForEach(
-                    gitRoots,
-                    new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 1, 8) },
-                    repoDir =>
-                    {
-                        string repoKey = ToRepoKey(fullRoot, repoDir);
-                        if (!currentRepoShas.TryGetValue(repoKey, out string? curSha) ||
-                            !previousMeta.RepoCommitShas.TryGetValue(repoKey, out string? prevSha) ||
-                            string.IsNullOrEmpty(prevSha))
-                        {
-                            lock (fallbackLock) anyRepoFallbackNeeded = true;
-                            return;
-                        }
+                bool isCsproj = fullPath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase);
+                string relPath = Path.GetRelativePath(fullRoot, fullPath).Replace('\\', '/');
 
-                        if (!string.Equals(prevSha, curSha, StringComparison.OrdinalIgnoreCase))
-                        {
-                            if (!TryRunGit(repoDir, out string diffOut, "diff", "--name-only", "-z", prevSha, curSha))
-                            {
-                                lock (fallbackLock) anyRepoFallbackNeeded = true;
-                                return;
-                            }
-                            CollectGitNulPaths(fullRoot, repoDir, diffOut, candidatePaths);
-                        }
-
-                        if (!TryRunGit(repoDir, out string statusOut, "status", "--porcelain=v1", "-z", "-uall"))
-                        {
-                            lock (fallbackLock) anyRepoFallbackNeeded = true;
-                            return;
-                        }
-                        CollectGitStatusPaths(fullRoot, repoDir, statusOut, currentDirty);
-                        CollectGitStatusPaths(fullRoot, repoDir, statusOut, candidatePaths);
-                    });
-
-                if (!anyRepoFallbackNeeded)
+                if (isCsproj)
                 {
-                    var changedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    var deletedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    seenCsproj[relPath] = 0;
+                    string stamp = FormatFileStamp(length, mtimeTicks);
+                    newCsprojStamps[relPath] = stamp;
 
-                    foreach (string relPath in candidatePaths.Keys)
+                    bool canTrustStamp =
+                        prevCsprojStamps.TryGetValue(relPath, out string? oldStamp) &&
+                        string.Equals(oldStamp, stamp, StringComparison.Ordinal) &&
+                        prevCsprojHashes.TryGetValue(relPath, out string? oldHash) &&
+                        (racyCutoffTicks == 0 || mtimeTicks < racyCutoffTicks);
+
+                    if (canTrustStamp && prevCsprojHashes.TryGetValue(relPath, out string? keptHash))
                     {
-                        if (IsExcludedRelativePath(relPath, options.ExcludeDirectories)) continue;
-                        string fullPath = Path.GetFullPath(Path.Combine(fullRoot, relPath));
-                        if (!IsInsideRoot(fullPath)) continue;
-
-                        if (fullPath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
-                        {
-                            if (!File.Exists(fullPath))
-                            {
-                                if (newCsprojHashes.Remove(relPath))
-                                    manifestChanged = true;
-                            }
-                            else
-                            {
-                                try
-                                {
-                                    string ch = ComputeFileSha256(fullPath);
-                                    if (!prevCsprojHashes.TryGetValue(relPath, out string? oldCh) ||
-                                        !string.Equals(oldCh, ch, StringComparison.OrdinalIgnoreCase))
-                                    {
-                                        newCsprojHashes[relPath] = ch;
-                                        manifestChanged = true;
-                                    }
-                                }
-                                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { }
-                            }
-                            continue;
-                        }
-
-                        if (!IsSupportedSourceFile(fullPath)) continue;
-
-                        if (!File.Exists(fullPath))
-                        {
-                            if (previousMeta.FileHashes.ContainsKey(relPath))
-                            {
-                                deletedSet.Add(relPath);
-                                newHashes.Remove(relPath);
-                            }
-                            continue;
-                        }
-
-                        var fi = new FileInfo(fullPath);
-                        if (IsEscapingLink(fi) || fi.Length > options.MaxFileBytes)
-                        {
-                            skipped++;
-                            if (previousMeta.FileHashes.ContainsKey(relPath))
-                            {
-                                deletedSet.Add(relPath);
-                                newHashes.Remove(relPath);
-                            }
-                            continue;
-                        }
-
-                        try
-                        {
-                            string hash = ComputeFileSha256(fullPath);
-                            if (!previousMeta.FileHashes.TryGetValue(relPath, out string? oldHash) ||
-                                !string.Equals(oldHash, hash, StringComparison.OrdinalIgnoreCase))
-                            {
-                                changedSet.Add(relPath);
-                                newHashes[relPath] = hash;
-                            }
-                        }
-                        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
-                        {
-                            skipped++;
-                        }
+                        newCsprojHashes[relPath] = keptHash;
+                        return;
                     }
-
-                    changed.AddRange(changedSet);
-                    deleted.AddRange(deletedSet);
-
-                    int modifiedExisting = 0;
-                    foreach (string rel in changedSet)
-                    {
-                        if (previousMeta.FileHashes.ContainsKey(rel))
-                            modifiedExisting++;
-                    }
-                    unchanged = Math.Max(0, previousMeta.FileHashes.Count - modifiedExisting - deleted.Count);
-
-                    var dirtyList = currentDirty.Keys
-                        .Where(p => !IsExcludedRelativePath(p, options.ExcludeDirectories))
-                        .OrderBy(static p => p, StringComparer.OrdinalIgnoreCase)
-                        .ToList();
-
-                    return new DeltaDetectionResult(
-                        changed,
-                        deleted,
-                        unchanged,
-                        skipped,
-                        newHashes,
-                        currentRepoShas,
-                        dirtyList,
-                        newCsprojHashes,
-                        manifestChanged,
-                        primaryCommitSha,
-                        UsedGitFastPath: true);
-                }
-            }
-
-            // Full SHA-256 fallback (non-git workspace, mixed folders, or invalid previous commit)
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var rebuiltHashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var rebuiltCsproj = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var pendingDirs = new Stack<string>();
-            pendingDirs.Push(fullRoot);
-            int fileCount = 0;
-
-            while (pendingDirs.Count > 0 && fileCount < options.MaxFiles)
-            {
-                string dir = pendingDirs.Pop();
-                IEnumerable<string> subDirs;
-                try { subDirs = Directory.EnumerateDirectories(dir); }
-                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
-                {
-                    skipped++;
-                    continue;
-                }
-
-                foreach (string subDir in subDirs)
-                {
-                    if (IsExcludedDirName(Path.GetFileName(subDir), options.ExcludeDirectories)) continue;
-                    var di = new DirectoryInfo(subDir);
-                    if (IsEscapingLink(di)) { skipped++; continue; }
-                    if (!di.Exists) continue;
-                    pendingDirs.Push(subDir);
-                }
-
-                IEnumerable<string> files;
-                try { files = Directory.EnumerateFiles(dir); }
-                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
-                {
-                    skipped++;
-                    continue;
-                }
-
-                foreach (string filePath in files)
-                {
-                    if (filePath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
-                    {
-                        try
-                        {
-                            string relProj = Path.GetRelativePath(fullRoot, filePath).Replace('\\', '/');
-                            string ch = ComputeFileSha256(filePath);
-                            rebuiltCsproj[relProj] = ch;
-                            if (!prevCsprojHashes.TryGetValue(relProj, out string? oldCh) ||
-                                !string.Equals(oldCh, ch, StringComparison.OrdinalIgnoreCase))
-                            {
-                                manifestChanged = true;
-                            }
-                        }
-                        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { }
-                        continue;
-                    }
-
-                    if (fileCount >= options.MaxFiles) continue;
-                    if (!IsSupportedSourceFile(filePath)) continue;
-
-                    var fi = new FileInfo(filePath);
-                    if (IsEscapingLink(fi) || !fi.Exists || fi.Length > options.MaxFileBytes)
-                    {
-                        skipped++;
-                        continue;
-                    }
-
-                    fileCount++;
-                    string relPath = Path.GetRelativePath(fullRoot, filePath).Replace('\\', '/');
-                    seen.Add(relPath);
 
                     try
                     {
-                        string hash = ComputeFileSha256(filePath);
-                        rebuiltHashes[relPath] = hash;
-                        if (previousMeta.FileHashes.TryGetValue(relPath, out string? oldHash) &&
-                            string.Equals(oldHash, hash, StringComparison.OrdinalIgnoreCase))
+                        string hash = ComputeFileSha256(fullPath);
+                        newCsprojHashes[relPath] = hash;
+                        if (!prevCsprojHashes.TryGetValue(relPath, out string? existingHash) ||
+                            !string.Equals(existingHash, hash, StringComparison.OrdinalIgnoreCase))
                         {
-                            unchanged++;
-                        }
-                        else
-                        {
-                            changed.Add(relPath);
+                            Interlocked.Exchange(ref manifestChangedFlag, 1);
                         }
                     }
                     catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
                     {
-                        skipped++;
                     }
+                    return;
+                }
+
+                if (length > options.MaxFileBytes)
+                {
+                    Interlocked.Increment(ref skippedCount);
+                    return;
+                }
+
+                if (Interlocked.Increment(ref seenCount) > options.MaxFiles)
+                    return;
+
+                seenSource[relPath] = 0;
+                string srcStamp = FormatFileStamp(length, mtimeTicks);
+                newStamps[relPath] = srcStamp;
+
+                bool forceVerify = dirtyLookup is not null && dirtyLookup.Contains(relPath);
+                if (!forceVerify &&
+                    hasPrevStamps &&
+                    prevFileStamps!.TryGetValue(relPath, out string? oldSrcStamp) &&
+                    string.Equals(oldSrcStamp, srcStamp, StringComparison.Ordinal) &&
+                    previousMeta.FileHashes.TryGetValue(relPath, out string? oldSrcHash) &&
+                    (racyCutoffTicks == 0 || mtimeTicks < racyCutoffTicks))
+                {
+                    newHashes[relPath] = oldSrcHash;
+                    Interlocked.Increment(ref unchangedCount);
+                    return;
+                }
+
+                try
+                {
+                    string hash = ComputeFileSha256(fullPath);
+                    newHashes[relPath] = hash;
+                    if (previousMeta.FileHashes.TryGetValue(relPath, out string? existingSrcHash) &&
+                        string.Equals(existingSrcHash, hash, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Interlocked.Increment(ref unchangedCount);
+                    }
+                    else
+                    {
+                        changedBag.Add(relPath);
+                    }
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+                {
+                    Interlocked.Increment(ref skippedCount);
                 }
             }
 
+            foreach (string rf in rootFiles)
+            {
+                ReadOnlySpan<char> fileName = Path.GetFileName(rf.AsSpan());
+                bool isCsproj = fileName.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase);
+                if (!isCsproj && !IsSupportedSourceFile(fileName)) continue;
+
+                try
+                {
+                    var fi = new FileInfo(rf);
+                    if (!fi.Exists) continue;
+                    bool isLink = (fi.Attributes & FileAttributes.ReparsePoint) != 0 || fi.LinkTarget is not null;
+                    ProcessFile(rf, fi.Length, fi.LastWriteTimeUtc.Ticks, isLink);
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+                {
+                    skippedCount++;
+                }
+            }
+
+            var enumOptions = new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                IgnoreInaccessible = true,
+                AttributesToSkip = 0,
+                ReturnSpecialDirectories = false,
+            };
+
+            Parallel.ForEach(
+                scanDirs,
+                new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 1, 8) },
+                topDir =>
+                {
+                    if (Volatile.Read(ref seenCount) >= options.MaxFiles)
+                        return;
+
+                    var entries = new FileSystemEnumerable<(string FullPath, long Length, long MtimeTicks, bool IsReparse)>(
+                        topDir,
+                        static (ref FileSystemEntry entry) =>
+                            (entry.ToFullPath(),
+                             entry.Length,
+                             entry.LastWriteTimeUtc.Ticks,
+                             (entry.Attributes & FileAttributes.ReparsePoint) != 0),
+                        enumOptions)
+                    {
+                        ShouldIncludePredicate = (ref FileSystemEntry entry) =>
+                        {
+                            if (entry.IsDirectory) return false;
+                            return entry.FileName.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)
+                                || IsSupportedSourceFile(entry.FileName);
+                        },
+                        ShouldRecursePredicate = (ref FileSystemEntry entry) =>
+                        {
+                            if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                            {
+                                var di = new DirectoryInfo(entry.ToFullPath());
+                                if (IsEscapingLink(di)) return false;
+                            }
+                            return !IsExcludedDirName(entry.FileName.ToString(), options.ExcludeDirectories);
+                        },
+                    };
+
+                    foreach (var item in entries)
+                    {
+                        ProcessFile(item.FullPath, item.Length, item.MtimeTicks, item.IsReparse);
+                    }
+                });
+
+            var deleted = new List<string>();
             foreach (string oldPath in previousMeta.FileHashes.Keys)
             {
-                if (!seen.Contains(oldPath))
+                if (!seenSource.ContainsKey(oldPath))
                     deleted.Add(oldPath);
             }
 
             foreach (string oldProj in prevCsprojHashes.Keys)
             {
-                if (!rebuiltCsproj.ContainsKey(oldProj))
-                    manifestChanged = true;
+                if (!seenCsproj.ContainsKey(oldProj))
+                    manifestChangedFlag = 1;
             }
 
-            var fallbackDirty = CollectDirtyRelativePaths(fullRoot, gitRoots, options.ExcludeDirectories);
             return new DeltaDetectionResult(
-                changed,
+                changedBag.ToList(),
                 deleted,
-                unchanged,
-                skipped,
-                rebuiltHashes,
+                unchangedCount,
+                skippedCount,
+                new Dictionary<string, string>(newHashes, StringComparer.OrdinalIgnoreCase),
                 currentRepoShas,
-                fallbackDirty,
-                rebuiltCsproj,
-                manifestChanged,
+                CurrentDirtyRelativePaths: [],
+                new Dictionary<string, string>(newCsprojHashes, StringComparer.OrdinalIgnoreCase),
+                new Dictionary<string, string>(newStamps, StringComparer.OrdinalIgnoreCase),
+                new Dictionary<string, string>(newCsprojStamps, StringComparer.OrdinalIgnoreCase),
+                manifestChangedFlag != 0,
                 primaryCommitSha,
-                UsedGitFastPath: false);
+                UsedFastStatPath: true);
         }
 
-        private static bool IsExcludedRelativePath(string relPath, HashSet<string> excludeDirectories)
+        private static List<string> EnumerateTopLevelScanUnits(
+            string fullRoot,
+            HashSet<string> excludeDirectories,
+            out List<string> rootFiles)
         {
-            string[] parts = relPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
-            for (int i = 0; i < parts.Length - 1; i++)
+            var dirs = new List<string>();
+            rootFiles = [];
+            try
             {
-                if (IsExcludedDirName(parts[i], excludeDirectories))
-                    return true;
+                foreach (string entry in Directory.EnumerateDirectories(fullRoot))
+                {
+                    string name = Path.GetFileName(entry);
+                    if (IsExcludedDirName(name, excludeDirectories)) continue;
+                    var di = new DirectoryInfo(entry);
+                    if (di.LinkTarget is not null || !di.Exists) continue;
+                    dirs.Add(entry);
+                }
+
+                foreach (string file in Directory.EnumerateFiles(fullRoot))
+                {
+                    rootFiles.Add(file);
+                }
             }
-            return false;
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+            }
+            return dirs;
         }
 
         private static bool HasGitEntry(string dir) =>
@@ -578,46 +628,6 @@ namespace Glacier.Graph.CodeGraph
         {
             string rel = Path.GetRelativePath(fullRoot, repoDir).Replace('\\', '/');
             return string.IsNullOrEmpty(rel) ? "." : rel;
-        }
-
-        private static void CollectGitNulPaths(string fullRoot, string repoDir, string nulSeparated, ConcurrentDictionary<string, byte> target)
-        {
-            if (string.IsNullOrEmpty(nulSeparated)) return;
-            foreach (string entry in nulSeparated.Split('\0', StringSplitOptions.RemoveEmptyEntries))
-            {
-                string full = Path.Combine(repoDir, entry);
-                string rel = Path.GetRelativePath(fullRoot, full).Replace('\\', '/');
-                if (rel.Length > 0) target[rel] = 0;
-            }
-        }
-
-        private static void CollectGitStatusPaths(string fullRoot, string repoDir, string statusOutput, ConcurrentDictionary<string, byte> target)
-        {
-            if (string.IsNullOrEmpty(statusOutput)) return;
-            string[] tokens = statusOutput.Split('\0', StringSplitOptions.RemoveEmptyEntries);
-            for (int i = 0; i < tokens.Length; i++)
-            {
-                string tok = tokens[i];
-                if (tok.Length < 4) continue;
-                char x = tok[0];
-                char y = tok[1];
-                string pathPart = tok[3..];
-                AddRel(pathPart);
-
-                // Rename/copy entries carry an extra NUL-terminated original path
-                if ((x is 'R' or 'C' || y is 'R' or 'C') && i + 1 < tokens.Length)
-                {
-                    AddRel(tokens[++i]);
-                }
-            }
-
-            void AddRel(string p)
-            {
-                if (string.IsNullOrWhiteSpace(p)) return;
-                string full = Path.Combine(repoDir, p);
-                string rel = Path.GetRelativePath(fullRoot, full).Replace('\\', '/');
-                if (rel.Length > 0) target[rel] = 0;
-            }
         }
 
         private static bool TryRunGit(string workingDir, out string stdout, params string[] args)

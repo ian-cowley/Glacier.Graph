@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Glacier.Graph.CodeGraph;
@@ -10,15 +11,18 @@ using Glacier.Graph.Mcp;
 using Glacier.Graph.Storage;
 using Glacier.Graph.Traversal;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace Glacier.Graph.Tests
 {
     public sealed class CodeGraphV2Tests : IDisposable
     {
         private readonly string _tempDir;
+        private readonly ITestOutputHelper _output;
 
-        public CodeGraphV2Tests()
+        public CodeGraphV2Tests(ITestOutputHelper output)
         {
+            _output = output;
             _tempDir = Path.Combine(Path.GetTempPath(), $"glacier_cgv2_{Guid.NewGuid():N}");
             Directory.CreateDirectory(_tempDir);
         }
@@ -200,6 +204,109 @@ namespace Glacier.Graph.Tests
                 Assert.Contains(impact.AffectedFiles, static f => f.FilePath == "Beta.cs");
                 Assert.Contains(impact.AffectedFiles, static f => f.FilePath == "Gamma.cs");
             }
+        }
+
+        [Fact]
+        public void TryReadGitHeadSha_HandlesLooseRefDetachedGitdirPointerAndPackedRefs()
+        {
+            // 1. Loose ref
+            string repoLoose = Path.Combine(_tempDir, "loose");
+            Directory.CreateDirectory(Path.Combine(repoLoose, ".git", "refs", "heads"));
+            const string sha1 = "0123456789abcdef0123456789abcdef01234567";
+            File.WriteAllText(Path.Combine(repoLoose, ".git", "HEAD"), "ref: refs/heads/main\n");
+            File.WriteAllText(Path.Combine(repoLoose, ".git", "refs", "heads", "main"), sha1 + "\n");
+            Assert.Equal(sha1, CodeGraphDeltaDetector.TryReadGitHeadSha(repoLoose));
+
+            // 2. Detached HEAD
+            string repoDetached = Path.Combine(_tempDir, "detached");
+            Directory.CreateDirectory(Path.Combine(repoDetached, ".git"));
+            const string sha2 = "fedcba9876543210fedcba9876543210fedcba98";
+            File.WriteAllText(Path.Combine(repoDetached, ".git", "HEAD"), sha2 + "\n");
+            Assert.Equal(sha2, CodeGraphDeltaDetector.TryReadGitHeadSha(repoDetached));
+
+            // 3. Worktree .git file pointer + commondir + packed-refs
+            string commonGit = Path.Combine(_tempDir, "common.git");
+            string wtGit = Path.Combine(_tempDir, "wt.git");
+            string repoWt = Path.Combine(_tempDir, "worktree");
+            Directory.CreateDirectory(commonGit);
+            Directory.CreateDirectory(wtGit);
+            Directory.CreateDirectory(repoWt);
+            const string sha3 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            File.WriteAllText(Path.Combine(repoWt, ".git"), $"gitdir: {wtGit}\n");
+            File.WriteAllText(Path.Combine(wtGit, "commondir"), "../common.git\n");
+            File.WriteAllText(Path.Combine(wtGit, "HEAD"), "ref: refs/heads/feat/packed\n");
+            File.WriteAllText(Path.Combine(commonGit, "packed-refs"), $"# pack-refs with: peeled\n{sha3} refs/heads/feat/packed\n");
+            Assert.Equal(sha3, CodeGraphDeltaDetector.TryReadGitHeadSha(repoWt));
+        }
+
+        [Fact]
+        public void IncrementalIndex_PolarsPlus52Repos_DeltaDetectUnderOneSecond()
+        {
+            string? wsRoot = FindPolarsPlusRoot();
+            if (wsRoot is null) return;
+
+            var opts = new CodeGraphIndexOptions { IncludeWorkspaceManifest = false };
+            var gitRoots = CodeGraphDeltaDetector.DiscoverGitRoots(wsRoot, opts.ExcludeDirectories);
+            if (gitRoots.Count < 10) return;
+
+            // Seed baseline metadata with actual stamps + fake hash (only validating zero-edit fast-path speed)
+            var (csprojHashes, csprojStamps) = CodeGraphDeltaDetector.CollectCsprojHashesAndStamps(wsRoot, opts.ExcludeDirectories);
+            var repoShas = CodeGraphDeltaDetector.CollectRepoCommitShas(wsRoot, gitRoots, out string primarySha);
+            var seedMeta = new CodeGraphWorkspaceMetadata(
+                CodeGraphDeltaDetector.NormalizeRootPath(wsRoot),
+                primarySha,
+                CodeGraphJson.CurrentSchemaVersion,
+                DateTime.UtcNow.AddSeconds(-10).ToString("O"),
+                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                repoShas,
+                [],
+                csprojHashes,
+                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                csprojStamps);
+
+            // First call collects real stamps; rebuild seed using real stamps so second call is a true no-op delta check
+            DeltaDetectionResult warmup = CodeGraphDeltaDetector.DetectChanges(wsRoot, opts, seedMeta);
+            var steadyMeta = seedMeta with
+            {
+                IndexedAtUtc = DateTime.UtcNow.AddSeconds(-10).ToString("O"),
+                FileHashes = warmup.NewFileHashes,
+                FileStamps = warmup.NewFileStamps,
+                CsprojHashes = warmup.NewCsprojHashes,
+                CsprojStamps = warmup.NewCsprojStamps,
+                RepoCommitShas = warmup.CurrentRepoCommitShas,
+            };
+
+            var sw = Stopwatch.StartNew();
+            DeltaDetectionResult steady = CodeGraphDeltaDetector.DetectChanges(wsRoot, opts, steadyMeta);
+            sw.Stop();
+            _output.WriteLine($"PolarsPlus ({gitRoots.Count} git roots, {steady.UnchangedCount} files, {steady.NewCsprojHashes.Count} csproj): {sw.Elapsed.TotalMilliseconds:F1} ms");
+
+            Assert.True(steady.UsedFastStatPath);
+            Assert.Empty(steady.ChangedOrAddedRelativePaths);
+            Assert.Empty(steady.DeletedRelativePaths);
+            Assert.False(steady.ManifestChanged);
+            Assert.True(sw.Elapsed.TotalMilliseconds < 1000.0,
+                $"Expected < 1000 ms delta detect across {gitRoots.Count} git roots ({steady.UnchangedCount} files), got {sw.Elapsed.TotalMilliseconds:F1} ms");
+        }
+
+        private static string? FindPolarsPlusRoot([CallerFilePath] string thisFile = "")
+        {
+            string? startDir = string.IsNullOrEmpty(thisFile) ? AppContext.BaseDirectory : Path.GetDirectoryName(thisFile);
+            foreach (string start in new[] { startDir ?? AppContext.BaseDirectory, Directory.GetCurrentDirectory(), AppContext.BaseDirectory })
+            {
+                var dir = new DirectoryInfo(start);
+                while (dir is not null)
+                {
+                    if (Directory.Exists(Path.Combine(dir.FullName, "Glacier.Graph")) &&
+                        Directory.Exists(Path.Combine(dir.FullName, "Glacier.Inference")) &&
+                        Directory.Exists(Path.Combine(dir.FullName, ".git")))
+                    {
+                        return dir.FullName;
+                    }
+                    dir = dir.Parent;
+                }
+            }
+            return null;
         }
 
         [Fact]

@@ -146,7 +146,9 @@ namespace Glacier.Graph.CodeGraph
         Dictionary<string, string> FileHashes,
         Dictionary<string, string> RepoCommitShas,
         List<string>? DirtyRelativePaths = null,
-        Dictionary<string, string>? CsprojHashes = null);
+        Dictionary<string, string>? CsprojHashes = null,
+        Dictionary<string, string>? FileStamps = null,
+        Dictionary<string, string>? CsprojStamps = null);
 
     /// <summary>
     /// Caller or dependent symbol discovered during reverse-edge traversal.
@@ -230,6 +232,20 @@ namespace Glacier.Graph.CodeGraph
                         w.WriteString(kv.Key, kv.Value);
                 }
                 w.WriteEndObject();
+                w.WriteStartObject("fileStamps");
+                if (meta.FileStamps is not null)
+                {
+                    foreach (var kv in meta.FileStamps)
+                        w.WriteString(kv.Key, kv.Value);
+                }
+                w.WriteEndObject();
+                w.WriteStartObject("csprojStamps");
+                if (meta.CsprojStamps is not null)
+                {
+                    foreach (var kv in meta.CsprojStamps)
+                        w.WriteString(kv.Key, kv.Value);
+                }
+                w.WriteEndObject();
                 w.WriteEndObject();
             }
             return Encoding.UTF8.GetString(ms.ToArray());
@@ -290,6 +306,26 @@ namespace Glacier.Graph.CodeGraph
                     }
                 }
 
+                var fileStamps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                if (root.TryGetProperty("fileStamps", out JsonElement fsObj) && fsObj.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (JsonProperty p in fsObj.EnumerateObject())
+                    {
+                        if (p.Value.ValueKind == JsonValueKind.String)
+                            fileStamps[p.Name] = p.Value.GetString() ?? string.Empty;
+                    }
+                }
+
+                var csprojStamps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                if (root.TryGetProperty("csprojStamps", out JsonElement csObj) && csObj.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (JsonProperty p in csObj.EnumerateObject())
+                    {
+                        if (p.Value.ValueKind == JsonValueKind.String)
+                            csprojStamps[p.Name] = p.Value.GetString() ?? string.Empty;
+                    }
+                }
+
                 meta = new CodeGraphWorkspaceMetadata(
                     GetString(root, "rootPath"),
                     GetString(root, "lastCommitSha"),
@@ -298,7 +334,9 @@ namespace Glacier.Graph.CodeGraph
                     fileHashes,
                     repoShas,
                     dirtyPaths,
-                    csprojHashes);
+                    csprojHashes,
+                    fileStamps,
+                    csprojStamps);
                 return true;
             }
             catch (JsonException)

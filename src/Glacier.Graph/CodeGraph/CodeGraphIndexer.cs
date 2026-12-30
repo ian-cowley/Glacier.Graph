@@ -122,7 +122,7 @@ namespace Glacier.Graph.CodeGraph
                     stats.SemanticEdgesApplied = CodeGraphSemanticOverlay.ApplyFromFile(store, options.SemanticOverlayPath);
                 }
 
-                // Persist updated commit SHA / dirty paths / csproj hashes if HEAD moved or dirty file reverted
+                // Persist updated commit SHA / file stamps / csproj hashes if HEAD moved or dirty file reverted
                 var updatedMeta = new CodeGraphWorkspaceMetadata(
                     normalizedRoot,
                     delta.PrimaryCommitSha,
@@ -131,7 +131,9 @@ namespace Glacier.Graph.CodeGraph
                     delta.NewFileHashes,
                     delta.CurrentRepoCommitShas,
                     delta.CurrentDirtyRelativePaths,
-                    delta.NewCsprojHashes);
+                    delta.NewCsprojHashes,
+                    delta.NewFileStamps,
+                    delta.NewCsprojStamps);
                 store.AddNode(CodeGraphJson.MetaNodeId, CodeGraphJson.SerializeCodeGraphMetadata(updatedMeta));
                 sw.Stop();
                 stats.TotalNodes = store.NodeCount;
@@ -504,7 +506,9 @@ namespace Glacier.Graph.CodeGraph
                 delta.NewFileHashes,
                 delta.CurrentRepoCommitShas,
                 delta.CurrentDirtyRelativePaths,
-                delta.NewCsprojHashes);
+                delta.NewCsprojHashes,
+                delta.NewFileStamps,
+                delta.NewCsprojStamps);
             store.AddNode(CodeGraphJson.MetaNodeId, CodeGraphJson.SerializeCodeGraphMetadata(finalMeta));
 
             sw.Stop();
@@ -523,6 +527,7 @@ namespace Glacier.Graph.CodeGraph
             var stats = new CodeGraphIndexStats();
             var parsedFiles = new List<(ParsedFileSymbols Parsed, string Sha256)>();
             var fileHashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var fileStamps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var edgeDedup = new HashSet<(string Source, string Target, string Relation)>();
 
             void AddEdgeOnce(string src, string dst, string rel, float weight = CodeGraphConfidence.HeuristicWeight)
@@ -635,6 +640,7 @@ namespace Glacier.Graph.CodeGraph
                     ParsedFileSymbols parsed = CodeLanguageScanner.Scan(relPath, text, lang);
                     parsedFiles.Add((parsed, sha256));
                     fileHashes[relPath] = sha256;
+                    fileStamps[relPath] = CodeGraphDeltaDetector.FormatFileStamp(fi);
                     stats.FilesIndexed++;
                     stats.LanguageCounts[lang] = stats.LanguageCounts.GetValueOrDefault(lang, 0) + 1;
                 }
@@ -739,11 +745,10 @@ namespace Glacier.Graph.CodeGraph
                 stats.SemanticEdgesApplied = CodeGraphSemanticOverlay.ApplyFromFile(store, options.SemanticOverlayPath);
             }
 
-            // Persist delta-indexing metadata inside GraphStore
+            // Persist delta-indexing metadata inside GraphStore (0 git.exe spawns in normal case)
             List<string> gitRoots = CodeGraphDeltaDetector.DiscoverGitRoots(fullRoot, options.ExcludeDirectories);
             Dictionary<string, string> repoShas = CodeGraphDeltaDetector.CollectRepoCommitShas(fullRoot, gitRoots, out string primarySha);
-            List<string> dirtyPaths = CodeGraphDeltaDetector.CollectDirtyRelativePaths(fullRoot, gitRoots, options.ExcludeDirectories);
-            Dictionary<string, string> csprojHashes = CodeGraphDeltaDetector.CollectCsprojHashes(fullRoot, options.ExcludeDirectories);
+            var (csprojHashes, csprojStamps) = CodeGraphDeltaDetector.CollectCsprojHashesAndStamps(fullRoot, options.ExcludeDirectories);
             stats.LastCommitSha = primarySha;
 
             var meta = new CodeGraphWorkspaceMetadata(
@@ -753,8 +758,10 @@ namespace Glacier.Graph.CodeGraph
                 DateTime.UtcNow.ToString("O"),
                 fileHashes,
                 repoShas,
-                dirtyPaths,
-                csprojHashes);
+                DirtyRelativePaths: [],
+                csprojHashes,
+                fileStamps,
+                csprojStamps);
             store.AddNode(CodeGraphJson.MetaNodeId, CodeGraphJson.SerializeCodeGraphMetadata(meta));
 
             sw.Stop();
