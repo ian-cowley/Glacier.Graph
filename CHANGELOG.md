@@ -2,8 +2,9 @@
 
 All notable changes to `Glacier.Graph` are documented here.
 
-## Unreleased
+## v1.4.0 (2026-12-30)
 
+- **Pillar 23 `CodeGraph` v2 (`PR #17`, `PR #19`):** Incremental delta indexing (direct `.git/HEAD` resolution + parallel `FileSystemEnumerable` stat scan: 52 PolarsPlus repos in `111 ms`, `0` `git.exe` spawns), cross-repo `.csproj` manifest scanner (`depends_on_repo` / `references_assembly`), opt-in isolated Roslyn C# semantic disambiguation sidecar (`glacier-codegraph-roslyn`), and compact MCP schemas/projections.
 - Added local multi-language `CodeGraph` subsystem (`Glacier.Graph.CodeGraph`): `CodeLanguageScanner` (C#, Python, TS/JS, Rust, C/C++/CUDA/HIP with comment/string masking), `CodeGraphIndexer` (two-pass cross-file imports, inheritance, call, and type-reference graph builder with symlink containment), and `CodeGraphQuery` (`FindSymbols`, `FindCallers`, `FindImpact`, `GetFileOutline`).
 - Added 5 zero-reflection MCP tools to `GraphMcpServer`: `index_codebase`, `find_symbol`, `find_callers`, `find_impact`, and `get_file_outline`, confined via `GLACIER_GRAPH_CODE_DIR` (falling back to `GLACIER_GRAPH_DATA_DIR`).
 
